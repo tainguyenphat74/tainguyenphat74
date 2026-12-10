@@ -1,0 +1,18 @@
+.assistant-page { max-width: 720px; }
+.back-link { display: inline-block; margin-bottom: 34px; color: var(--muted); font-size: 13px; }
+.assistant-header h1 { margin-bottom: 12px; }
+.tagline { max-width: 56ch; font-size: 17px; line-height: 1.6; }
+.hero-image { margin: 30px 0 0; }
+.hero-image img { display: block; width: 100%; max-height: 460px; object-fit: cover; object-position: center 58%; border-radius: 8px; }
+.hero-image figcaption { margin-top: 9px; color: var(--muted); font-size: 12px; }
+.assistant-page section { margin-top: 44px; }
+.assistant-page h2 { margin-bottom: 12px; text-transform: lowercase; }
+.assistant-page section p { max-width: 65ch; }
+.byline { margin-top: 52px; padding-top: 18px; border-top: 1px solid var(--rule); color: var(--muted); font-size: 12px; }
+@media (max-width: 600px) {
+  .assistant-page { padding-top: 40px; }
+  .back-link { margin-bottom: 28px; }
+  .tagline { font-size: 16px; }
+  .hero-image img { max-height: 360px; }
+  .assistant-page section { margin-top: 36px; }
+}
