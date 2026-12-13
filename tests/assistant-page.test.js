@@ -26,4 +26,7 @@ test('portfolio homepage links to the assistant page', () => {
   const home = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   assert.match(home, /href="\/assistant"/);
   assert.match(home, /personal AI assistant/i);
+  assert.match(home, /class="assistant-feature-link"[\s\S]*href="\/assistant"/);
+  assert.match(home, /<h2[^>]*id="assistant-feature-title"[^>]*>Meet my AI assistant<\/h2>/);
+  assert.match(home, /class="assistant-feature-image"/);
 });
