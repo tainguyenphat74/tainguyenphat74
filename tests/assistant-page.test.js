@@ -22,6 +22,15 @@ test('assistant page presents the approved copy and its image', () => {
   assert.equal(fs.existsSync(imageUrl), true, 'the uploaded ITX image should be copied into the site assets');
 });
 
+test('portfolio pages version the shared stylesheet to bypass stale CDN and browser caches', () => {
+  const home = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+  const assistant = fs.readFileSync(pageUrl, 'utf8');
+  const versionedStylesheet = /href="(?:\.\.\/)?style\.css\?v=assistant-homepage-c83105a"/;
+
+  assert.match(home, versionedStylesheet);
+  assert.match(assistant, versionedStylesheet);
+});
+
 test('portfolio homepage links to the assistant page', () => {
   const home = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   assert.match(home, /href="\/assistant"/);
