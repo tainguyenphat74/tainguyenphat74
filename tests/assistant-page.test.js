@@ -22,6 +22,17 @@ test('assistant page presents the approved copy and its image', () => {
   assert.equal(fs.existsSync(imageUrl), true, 'the uploaded ITX image should be copied into the site assets');
 });
 
+test('self-hosted pages do not request Vercel-only analytics', () => {
+  const pages = [
+    fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8'),
+    fs.readFileSync(pageUrl, 'utf8'),
+  ];
+
+  for (const page of pages) {
+    assert.doesNotMatch(page, /\/_vercel\/|window\.va\s*=/);
+  }
+});
+
 test('portfolio pages version the shared stylesheet to bypass stale CDN and browser caches', () => {
   const home = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   const assistant = fs.readFileSync(pageUrl, 'utf8');
