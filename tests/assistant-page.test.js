@@ -9,8 +9,8 @@ test('assistant page presents the approved copy and its image', () => {
   assert.equal(fs.existsSync(pageUrl), true, 'assistant route should have an index page');
   const page = fs.readFileSync(pageUrl, 'utf8');
 
-  assert.match(page, /<h1[^>]*>Tai Nguyen’s AI assistant<\/h1>/);
-  assert.match(page, /AI companion/);
+  assert.match(page, /<h1[^>]*>A little context goes a long way\.<\/h1>/);
+  assert.match(page, /personal AI assistant/i);
   assert.match(page, /JnJ Automation/);
   assert.match(page, /GPT-6\.2-Sol/);
   assert.match(page, /around the clock/);
@@ -36,7 +36,7 @@ test('self-hosted pages do not request Vercel-only analytics', () => {
 test('portfolio pages version the shared stylesheet to bypass stale CDN and browser caches', () => {
   const home = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   const assistant = fs.readFileSync(pageUrl, 'utf8');
-  const versionedStylesheet = /href="(?:\.\.\/)?style\.css\?v=assistant-homepage-c83105a"/;
+  const versionedStylesheet = /href="(?:\.\.\/)?style\.css\?v=bento-assistant-v1"/;
 
   assert.match(home, versionedStylesheet);
   assert.match(assistant, versionedStylesheet);
@@ -46,7 +46,7 @@ test('portfolio homepage links to the assistant page', () => {
   const home = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   assert.match(home, /href="\/assistant"/);
   assert.match(home, /personal AI assistant/i);
-  assert.match(home, /class="assistant-feature-link"[\s\S]*href="\/assistant"/);
+  assert.match(home, /class="assistant-feature-link machine tile"[^>]*href="\/assistant"/);
   assert.match(home, /<h2[^>]*id="assistant-feature-title"[^>]*>Meet my AI assistant<\/h2>/);
   assert.match(home, /class="assistant-feature-image"/);
 });

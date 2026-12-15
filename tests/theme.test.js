@@ -19,10 +19,11 @@ function setup(saved, blocked = false) {
 test('defaults to system and follows device changes', () => {
   const s = setup();
   assert.equal(s.root.dataset.theme, 'light');
+  assert.equal(s.meta.content, '#e5eef0');
   assert.equal(s.buttons[2]['aria-pressed'], 'true');
   s.media.matches = true; s.mediaEvents.change();
   assert.equal(s.root.dataset.theme, 'dark');
-  assert.equal(s.meta.content, '#191919');
+  assert.equal(s.meta.content, '#111116');
 });
 test('explicit mode persists and ignores device changes', () => {
   const s = setup('dark');
@@ -35,6 +36,7 @@ test('explicit mode persists and ignores device changes', () => {
 test('invalid preferences and blocked storage remain usable', () => {
   for (const s of [setup('invalid'), setup(null, true)]) {
     assert.equal(s.root.dataset.theme, 'light');
+    assert.equal(s.meta.content, '#e5eef0');
     s.buttons[0].click();
     assert.equal(s.root.dataset.theme, 'dark');
   }

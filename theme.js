@@ -13,7 +13,7 @@
     const resolved = mode === 'system' ? (system.matches ? 'dark' : 'light') : mode;
     document.documentElement.dataset.theme = resolved;
     const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) meta.content = resolved === 'dark' ? '#191919' : '#fafafa';
+    if (meta) meta.content = resolved === 'dark' ? '#111116' : '#e5eef0';
     document.querySelectorAll('[data-theme-mode]').forEach(button => {
       button.setAttribute('aria-pressed', String(button.dataset.themeMode === mode));
     });
