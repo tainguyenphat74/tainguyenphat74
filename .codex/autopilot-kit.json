@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "kit": "codex-autopilot-kit",
+  "version": "1.0.0",
+  "profile": "economy",
+  "preset": "generic",
+  "projectScoped": true,
+  "concurrency": 1,
+  "roles": {
+    "explorer": {
+      "model": "gpt-6-luna",
+      "reasoning": "medium",
+      "readOnly": true
+    },
+    "worker": {
+      "model": "gpt-6-luna",
+      "reasoning": "medium",
+      "readOnly": false
+    },
+    "reviewer": {
+      "model": "gpt-6-luna",
+      "reasoning": "high",
+      "readOnly": true
+    }
+  },
+  "installedAt": "2026-12-19T16:55:25.943Z",
+  "updatedAt": "2026-12-19T16:55:25.943Z"
+}
