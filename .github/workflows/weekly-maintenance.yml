@@ -1,0 +1,70 @@
+name: Weekly portfolio maintenance
+
+on:
+  schedule:
+    - cron: '17 2 * * 1' # Monday 09:17 in Vietnam
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  maintenance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npm test
+      - name: Check live pages, view count and project links
+        if: success() || failure()
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync } from 'node:fs';
+          import { setTimeout as wait } from 'node:timers/promises';
+
+          const site = 'https://tainguyenphat.com';
+          const html = readFileSync('index.html', 'utf8');
+          const projects = [...html.matchAll(/<a\b[^>]*class="[^"]*\bproject\b[^"]*"[^>]*>/gi)]
+            .map(([tag]) => tag.match(/href="(https?:\/\/[^"]+)"/i)?.[1]);
+          if (!projects.length || projects.includes(undefined)) {
+            console.error('::error::Could not read project links from index.html');
+            process.exitCode = 1;
+          }
+
+          async function check(url, expected) {
+            for (let attempt = 1; attempt <= 3; attempt++) {
+              try {
+                const response = await fetch(url, { signal: AbortSignal.timeout(15000) });
+                if (!response.ok) throw new Error('HTTP ' + response.status);
+                if (expected === 'counter') {
+                  const { count } = await response.json();
+                  if (!Number.isSafeInteger(count) || count < 0) throw new Error('Invalid view count');
+                } else if (expected && !(await response.text()).includes(expected)) {
+                  throw new Error('Missing page content: ' + expected);
+                }
+                console.log('OK', url);
+                return;
+              } catch (error) {
+                if (attempt === 3) {
+                  console.error('::error::' + url + ' — ' + error.message);
+                  process.exitCode = 1;
+                  return;
+                }
+                await wait(5000);
+              }
+            }
+          }
+
+          await Promise.all([
+            check(site + '/', 'href="/assistant"'),
+            check(site + '/assistant', 'id="assistant-main"'),
+            check(site + '/api/views', 'counter'),
+            ...projects.filter(Boolean).map(url => check(url)),
+          ]);
+          NODE
