@@ -24,7 +24,7 @@
   <link rel="apple-touch-icon" href="assets/favicon.png">
   <link rel="canonical" href="https://tainguyenphat.com">
   <script src="theme.js"></script>
-  <link rel="stylesheet" href="style.css?v=bento-assistant-v1">
+  <link rel="stylesheet" href="style.css?v=studio-v2">
   <script type="application/ld+json">
   {"@context":"https://schema.org","@type":"Person","name":"Tai Nguyen Phat","url":"https://tainguyenphat.com","image":"https://tainguyenphat.com/assets/avatar.png","jobTitle":"Software Engineer and Indie Maker","description":"Software Engineer from Vietnam with 4+ years of experience building SaaS products.","nationality":"Vietnamese","email":"nguyentai2760@gmail.com","sameAs":["https://github.com/tainguyenphat74","https://www.linkedin.com/in/tainguyenphat74","https://x.com/tainguyenphat74","https://www.threads.com/@eli.tigerr","https://www.facebook.com/tainguyenphat74","https://www.instagram.com/eli.tigerr"]}
   </script>
@@ -35,6 +35,8 @@
     <header class="sitebar">
       <a class="identity" href="/" aria-label="Tai Nguyen Phat, home"><img class="avatar" src="assets/avatar.png" alt="" width="42" height="42"><span>Tai Nguyen Phat</span></a>
       <nav class="header-links" aria-label="Primary links">
+        <a href="#work">Projects</a>
+        <a href="#about">About</a>
         <a href="https://github.com/tainguyenphat74" target="_blank" rel="me noopener">GitHub</a>
         <a class="email-button" href="mailto:nguyentai2760@gmail.com">Email me <span aria-hidden="true">↗</span></a>
       </nav>
@@ -42,16 +44,17 @@
     <main id="main" class="bento-home">
       <section class="intro tile" aria-labelledby="intro-title">
         <p class="role">Software engineer in Vietnam</p>
-        <h1 id="intro-title">I make<br>small tools<span>.</span></h1>
-        <p>When something gets in the way often enough, I build a little tool to fix it.</p>
+        <h1 id="intro-title">I make<br><em>small tools.</em></h1>
+        <p>I’m Tai. I build software to solve problems I keep running into, from reading API specs to practicing a new language.</p>
+        <a class="work-link" href="#work">Explore my work <span aria-hidden="true">↓</span></a>
       </section>
       <a class="assistant-feature-link machine tile" href="/assistant" aria-labelledby="assistant-feature-title">
-        <img class="assistant-feature-image" src="assets/ai-assistant-itx.jpg" alt="" width="1536" height="2048" fetchpriority="high">
-        <span class="assistant-feature-copy"><span class="assistant-feature-eyebrow">Running on my PC, around the clock</span><h2 id="assistant-feature-title">Meet my AI assistant</h2><span class="assistant-feature-description">A personal assistant for everyday questions and the things I’m building.</span></span>
+        <img class="assistant-feature-image" src="assets/ai-assistant-itx.jpg" alt="The PC running my personal AI assistant" width="1536" height="2048" fetchpriority="high">
+        <span class="assistant-feature-copy"><span class="assistant-feature-eyebrow">On my PC, around the clock</span><h2 id="assistant-feature-title">Meet my AI assistant</h2></span>
         <span class="arrow" aria-hidden="true">↗</span>
       </a>
-      <section class="projects" id="work" aria-labelledby="projects-title">
-        <div class="projects-heading"><h2 id="projects-title">A couple of things I’ve built</h2><p>Small tools for everyday problems.</p></div>
+      <section class="projects" id="work" tabindex="-1" aria-labelledby="projects-title">
+        <div class="projects-heading"><h2 id="projects-title">Selected projects</h2><a href="https://github.com/tainguyenphat74?tab=repositories" target="_blank" rel="noopener">More on GitHub ↗</a></div>
         <div class="project-pair">
           <a class="project tile" href="https://specviewer.app" target="_blank" rel="noopener" aria-labelledby="spec-title">
             <img class="project-thumb" src="assets/specviewer.png" alt="SpecViewer interface showing an OpenAPI specification" width="1200" height="630" loading="lazy">
@@ -63,14 +66,14 @@
           </a>
         </div>
       </section>
-      <section class="about tile" aria-labelledby="about-title">
+      <section class="about tile" id="about" aria-labelledby="about-title">
         <h2 id="about-title">A little about me</h2>
-        <p>I like turning a small frustration into something useful. SpecViewer and Echoling started as problems I wanted to solve, then became tools I could share.</p>
+        <p>I’m a software engineer based in Vietnam. For more than four years I’ve taken SaaS products from the first sketch to production. I still start most side projects with a problem of my own.</p>
       </section>
       <section class="contact-card tile" aria-labelledby="contact-title">
-        <h2 id="contact-title">Have something in mind?</h2>
-        <p>An idea, a question, or a small problem worth solving? I’d like to hear it.</p>
-        <a class="contact-link" href="mailto:nguyentai2760@gmail.com">Email me ↗</a>
+        <h2 id="contact-title">Get in touch</h2>
+        <p>I’d love to hear about what you’re building.</p>
+        <a class="contact-link" href="mailto:nguyentai2760@gmail.com">nguyentai2760@gmail.com ↗</a>
         <p class="views" id="views" hidden title="Counted once per browser/device, not verified unique people."><span class="view-count" id="view-count"></span><span class="view-label">visits to this page</span></p>
       </section>
     </main>
