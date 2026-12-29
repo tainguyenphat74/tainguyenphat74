@@ -36,7 +36,7 @@ test('self-hosted pages do not request Vercel-only analytics', () => {
 test('portfolio pages version the shared stylesheet to bypass stale CDN and browser caches', () => {
   const home = fs.readFileSync(new URL('../index.html', import.meta.url), 'utf8');
   const assistant = fs.readFileSync(pageUrl, 'utf8');
-  const versionedStylesheet = /href="(?:\.\.\/)?style\.css\?v=bento-assistant-v1"/;
+  const versionedStylesheet = /href="(?:\.\.\/)?style\.css\?v=studio-v2"/;
 
   assert.match(home, versionedStylesheet);
   assert.match(assistant, versionedStylesheet);
