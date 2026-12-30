@@ -1,0 +1,15 @@
+# Local AutopilotKit source, licence state, agent skills and run logs
+/kit/
+/.kit/
+/.agents/
+/kit-calls
+/kit-calls.log
+/.kit-license-key
+/autopilotkit.bundle
+/autopilotkit*.zip
+/.env
+/.env.*
+!/.env.example
+/node_modules/
+/dist/
+/.wrangler/
