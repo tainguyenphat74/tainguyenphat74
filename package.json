@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "autopilotKit": {
-    "version": "0.2.377"
+    "version": "0.2.404"
   },
   "scripts": {
     "test": "node --test tests/*.test.js",
