@@ -1,0 +1,243 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://kit.example/schemas/manifest.schema.json",
+  "title": "Kit manifest (.kit/manifest.json)",
+  "type": "object",
+  "required": ["schema", "kit", "product", "modules", "platforms", "changes"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "schema": {
+      "const": 1
+    },
+    "kind": {
+      "enum": ["product", "platform"]
+    },
+    "kit": {
+      "type": "object",
+      "required": ["version", "upstream", "tagPrefix", "commit"],
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "$ref": "#/$defs/version"
+        },
+        "upstream": {
+          "type": "string"
+        },
+        "tagPrefix": {
+          "description": "Upstream release tags are <tagPrefix><version>; taken from the kit's kit.json name at install.",
+          "type": "string",
+          "minLength": 2
+        },
+        "commit": {
+          "type": "string"
+        },
+        "upstreamChosen": {
+          "description": "true: upstream was chosen by the owner (--upstream, --set-upstream); a kit.json upstream never moves it.",
+          "const": true
+        },
+        "feedback": {
+          "description": "Copied from the kit's kit.json when it configures feedback; absent otherwise (kit feedback is off).",
+          "type": "object",
+          "required": ["url"],
+          "properties": {
+            "url": { "type": "string", "minLength": 1 },
+            "auth": { "enum": ["license", "none"] }
+          },
+          "additionalProperties": false
+        },
+        "telemetry": {
+          "description": "Copied from the kit's kit.json when it offers opt-in usage events; absent otherwise (the CLI never asks and never sends). Nothing is sent until the person says yes (kit telemetry on).",
+          "type": "object",
+          "required": ["url"],
+          "properties": {
+            "url": { "type": "string", "minLength": 1 },
+            "licenceLink": { "type": "boolean" }
+          },
+          "additionalProperties": false
+        },
+        "includedToolKeys": {
+          "description": "Copied from the kit's kit.json when it names a server for included tool keys; absent otherwise (kit tools add needs --key or the tool's environment variable).",
+          "type": "object",
+          "required": ["url"],
+          "properties": {
+            "url": { "type": "string", "minLength": 1 },
+            "support": { "type": "string", "minLength": 1, "maxLength": 200 }
+          },
+          "additionalProperties": false
+        },
+        "latestReleaseUrl": {
+          "description": "Copied from the kit's kit.json when it names one; absent otherwise (no update check).",
+          "type": "string",
+          "minLength": 1
+        },
+        "updateCheck": {
+          "description": "false: the owner turned the update check off (kit update --update-check off); kept across updates.",
+          "const": false
+        },
+        "vendor": {
+          "description": "sdk: thin vendoring; runner, CLI, Kit docs and skills come from the host install of commit (kit/core/config/bin/kit.ts).",
+          "const": "sdk"
+        },
+        "fromPin": {
+          "description": "Thin vendoring only: Kit modules taken from the pinned revision through the .kit/pin link (no copy; host/cli/src/from-pin.ts). Set by kit update --from-pin.",
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9/-]*$" },
+          "uniqueItems": true
+        },
+        "license": {
+          "description": "Copied from the kit's kit.json when it configures a licence; absent otherwise.",
+          "type": "object",
+          "required": ["validateUrl", "notice", "purchaseUrl"],
+          "additionalProperties": false,
+          "properties": {
+            "validateUrl": {
+              "type": "string",
+              "minLength": 1
+            },
+            "organizationId": {
+              "type": "string",
+              "minLength": 1
+            },
+            "notice": {
+              "type": "string",
+              "minLength": 1
+            },
+            "purchaseUrl": {
+              "type": "string",
+              "minLength": 1
+            },
+            "productNotice": {
+              "type": "string",
+              "minLength": 1
+            },
+            "match": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "valid": {
+              "type": "object",
+              "required": ["path", "values"],
+              "additionalProperties": false,
+              "properties": {
+                "path": { "type": "string", "minLength": 1 },
+                "values": { "type": "array", "minItems": 1, "items": { "type": "string" } }
+              }
+            }
+          }
+        }
+      }
+    },
+    "product": {
+      "type": "object",
+      "required": ["id", "name"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/id"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "domain": {
+          "type": "string"
+        },
+        "bundlePrefix": {
+          "type": "string"
+        },
+        "bundleId": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+$"
+        },
+        "company": {
+          "type": "string"
+        }
+      }
+    },
+    "modules": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["version", "files"],
+        "additionalProperties": false,
+        "properties": {
+          "version": {
+            "$ref": "#/$defs/version"
+          },
+          "files": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            }
+          }
+        }
+      }
+    },
+    "platforms": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["version", "paths"],
+        "additionalProperties": false,
+        "properties": {
+          "version": {
+            "$ref": "#/$defs/version"
+          },
+          "paths": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "changes": {
+      "type": "object",
+      "required": ["applied", "skipped"],
+      "additionalProperties": false,
+      "properties": {
+        "applied": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "uniqueItems": true
+        },
+        "skipped": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "pending": {
+          "type": "object",
+          "required": ["from", "to", "changes", "files", "managed"],
+          "properties": {
+            "from": { "type": "string" },
+            "to": { "type": "string" },
+            "changes": { "type": "array", "items": { "type": "object", "required": ["id"] } },
+            "files": { "type": "array", "items": { "type": "object", "required": ["path", "changes"] } },
+            "managed": { "type": "array", "items": { "type": "object" } }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]*$"
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^\\d+\\.\\d+\\.\\d+$"
+    }
+  }
+}
