@@ -1,7 +1,4 @@
-# Local AutopilotKit source, licence state, agent skills and run logs
-/kit/
-/.kit/
-/.agents/
+# AutopilotKit downloads, credentials and logs
 /kit-calls
 /kit-calls.log
 /.kit-license-key
@@ -13,3 +10,14 @@
 /node_modules/
 /dist/
 /.wrangler/
+
+# AutopilotKit local state and credentials
+/.kit/*
+!/.kit/manifest.json
+!/.kit/managed.json
+!/.kit/customizations.md
+
+/kit/**/node_modules/
+/.agents/**/node_modules/
+/kit/**/.env*
+/.agents/**/.env*

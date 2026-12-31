@@ -12,5 +12,6 @@
     "gate:fast": "node scripts/kit.mjs gate fast",
     "gate:full": "node scripts/kit.mjs gate full",
     "gate:deploy": "node scripts/kit.mjs gate deploy"
-  }
+  },
+  "trustedDependencies": []
 }
