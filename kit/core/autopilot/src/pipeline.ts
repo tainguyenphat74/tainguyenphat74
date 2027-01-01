@@ -30,6 +30,7 @@ import {
   LOST_RETRY_NOTE,
   leanProfileGap,
   readAnswer,
+  readDevOnly,
   readExternal,
   readFeedback,
   readFollowup,
@@ -138,7 +139,7 @@ import {
   sendJobsInventory,
   settlePrecheckFailures,
 } from "./outbox.ts";
-import { buildPrompt, fixPrompt, rebasePrompt, refusalPrompt, researchPrompt } from "./prompt.ts";
+import { buildPrompt, fixPrompt, precheckData, rebasePrompt, refusalPrompt, researchPrompt } from "./prompt.ts";
 import { runReleaseHooks } from "./release-hooks.ts";
 import { sweepReleased } from "./release-sweep.ts";
 import { flushReports, type Lane, reportSecurity, reportUrgent, type UrgentRun } from "./report.ts";
@@ -162,6 +163,7 @@ import {
   type PhaseResult,
 } from "./sandbox/contained.ts";
 import { loadRelay, type RelayQuota, relayCredential } from "./sandbox/relay.ts";
+import { noteRiding, readReport, rides } from "./security/state.ts";
 import { claimable } from "./signal.ts";
 import {
   applyEffects,
@@ -959,6 +961,8 @@ async function locked(
   /** Own-idea budget at the start (null = this run may build none) and the idea its session named (`ideas.ts`). */
   let ideas: IdeaBudget | null = null;
   let idea: string | null = null;
+  /** A security session's word that its High/Critical fixes are tooling only (`readDevOnly`), kept right after it. */
+  let devOnly = false;
   const ideaState = {
     stateDir: s.stateDir,
     product: s.product,
@@ -2171,10 +2175,12 @@ async function locked(
           issuesGiven: claimed.size + prep.given.length > 0,
           issueWithheld: job.kind === "bugfix" && trustedRun(rec.trust),
           reportsGiven: given.length > 0,
+          precheck: precheckData(prep.precheckSaid, trustedRun(rec.trust)),
         }),
         job.maxTurns,
       );
       Object.assign(rec, readResult(tree.dir));
+      if (job.kind === "security") devOnly = readDevOnly(tree.dir);
       // kept now, like the effects: a later fix or rebase session cannot swap it
       if (given.length) settles = { raw: readFeedback(tree.dir), given };
       const shown = shownKeys(requests);
@@ -2495,7 +2501,14 @@ async function locked(
       }
       const r = await boxPhase({ kind: "rebase", head: boxHead, base: tip, command: "", timeoutS: 900 });
       gitNotes.push(...r.stderr.split("\n").filter((l) => l.startsWith("[sandbox] ")));
-      const outcome = /^KIT_REBASE: (\w+)$/m.exec(r.stdout)?.[1] ?? "conflict";
+      const outcome = /^KIT_REBASE: (\w+)$/m.exec(r.stdout)?.[1];
+      // no verdict = the rebase itself broke (a crash, its time limit): never a conflict for a session to resolve
+      if (!outcome)
+        throw new Stop(
+          "failed",
+          "merge_failed",
+          `the rebase onto ${b} gave no verdict (exit ${r.code}): ${scrub(r.stderr).trim().slice(-300)}`,
+        );
       const on = (await exec(["git", "merge-base", "--is-ancestor", tip, boxHead], { cwd: s.repoDir })).code === 0;
       if (outcome === "conflict" || !on) return "conflict";
       await syncHost(tip);
@@ -2820,9 +2833,16 @@ async function locked(
         await decideAgain();
         if (boxing) await toController();
       }
+      /** What the change touches, listed before the merge moves the base (a security fix may ride, below). */
+      let changed: string[] = [];
       if (!delegated) {
         holdIfPaused("the merge");
         await decideAgain();
+        if (job.kind === "security") {
+          const range = `refs/remotes/origin/${s.baseBranch}...${work.head}`;
+          const names = await exec(["git", "diff", "--name-only", "-z", "--no-renames", range], { cwd: tree.dir });
+          if (names.code === 0) changed = names.stdout.split("\0").filter(Boolean);
+        }
         // the proof again under the release lock, on the decided head: the head or its status may have changed while
         // the run waited for the lock
         if (job.gate !== "none") await requireGateProof(s, exec, decidedHead);
@@ -2847,6 +2867,21 @@ async function locked(
       // Only lessons merged: nothing a user gets, so no release and no "released" for a run that changed nothing
       // (a bug-fix run that found nothing deployed its lessons line to production and read "released").
       if (work.lessonsOnly && !delegated) throw new Stop("ok", "no_change", "only lessons merged; nothing to release");
+      // A security fix of dependency files only gets no release of its own: it is on the base and goes out with the
+      // product's next release, or by itself after 72 h (the job's precheck, `KIT_RELEASE_PENDING`). A patch bump of
+      // a build tool released every product of a fleet one by one. A High/Critical fix rides only with the session's
+      // word that the package never runs in the released product; a controller job's release is its controller's.
+      if (job.kind === "security" && !delegated) {
+        const high = (readReport(s.stateDir, s.product)?.findings ?? []).some((f) => f.patch?.high);
+        if (rides(changed, high, devOnly)) {
+          noteRiding(s.stateDir, s.product, rec.commit ?? work.head);
+          throw new Stop(
+            "ok",
+            "merged",
+            "dependency files only: rides the next release (released by itself after 72 h)",
+          );
+        }
+      }
 
       holdIfPaused("the deploy");
       // Decided clean and merged (or handed to the controller that merges it): the change is the base's from here on

@@ -193,9 +193,10 @@ kit (`kit/services/feedback/README.md` in a platform that installed it).
     report carries (diagnostics, breadcrumbs, logs, session id), the Watch session and the server logs first;
     `needs_info` only with the note `missing: <field>` (rule 16; a boxed support run's other `needs_info` is refused,
     and so is a reply that asks without one). Budgets (host `kit-sla`, item SLA):
-    `new` 2 h to a first triage, `needs_info` 48 h after the ask (then the support job settles it from what is
-    attached or closes it with a polite note; never a second ask), `triaged` 24 h (a bug fixed or in progress, an
-    idea decided: build, plan or decline), `in_progress` 12 h. A `new` report and a triaged bug wake their job within minutes (its run takes seconds; waiting only
+    `new` 2 h to a first triage, a report the guard holds (`needs_info`, note `guard: ...`) 2 h until the escalation
+    run reads it as data (no job may open it, and nobody asked the reporter), `needs_info` 48 h after the ask (then
+    the support job settles it from what is attached or closes it with a polite note; never a second ask),
+    `triaged` 24 h (a bug fixed or in progress, an idea decided: build, plan or decline), `in_progress` 12 h. A `new` report and a triaged bug wake their job within minutes (its run takes seconds; waiting only
     made it late). At 75 % of a budget kit-sla wakes the product's job
     that owns the status (`new`/`needs_info`: support, or for an internal report its bug/idea job; triaged bug:
     bugfix, triaged idea: feature); past it, the

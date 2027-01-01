@@ -101,16 +101,20 @@ test("reads only `fixed` issues of the product with the read token; no url or to
   let seen = "";
   const fetcher = (async (url: URL, init?: RequestInit) => {
     seen = `${url} ${new Headers(init?.headers).get("authorization")}`;
-    return Response.json({
-      issues: [
-        { short_id: "ACME-1", work: { state: "fixed", commit: "abc1234", pr_url: null } },
-        { short_id: "ACME-2", work: { state: "released", commit: "abc1234" } },
-      ],
-    });
+    // the shape Watch really answers with: the list itself
+    return Response.json([
+      { short_id: "ACME-1", work: { state: "fixed", commit: "abc1234", pr_url: null } },
+      { short_id: "ACME-2", work: { state: "released", commit: "abc1234" } },
+    ]);
   }) as unknown as typeof fetch;
   expect(await fixedIssues(s, { R: "rt", W: "wt" }, fetcher)).toEqual([
     { id: "ACME-1", commit: "abc1234", pr_url: null },
   ]);
+  // a wrapped list is read too; any other shape is an error, never "no issue" (nothing was marked released for weeks)
+  const wrapped = (async () => Response.json({ issues: [{ short_id: "acme-3", work: { state: "fixed" } }] })) as never;
+  expect(await fixedIssues(s, { R: "rt" }, wrapped)).toEqual([{ id: "ACME-3", commit: null, pr_url: null }]);
+  const odd = (async () => Response.json({ items: [] })) as never;
+  await expect(fixedIssues(s, { R: "rt" }, odd)).rejects.toThrow("neither a list nor");
   expect(seen).toBe("http://watch.test/v1/issues?project=acme&work_state=fixed&status=all&limit=500 Bearer rt");
   expect(await fixedIssues(s, {}, fetcher)).toBeNull();
 });

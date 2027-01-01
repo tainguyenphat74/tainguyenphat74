@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync, readlinkSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { matchesAny } from "./files.ts";
 
@@ -20,13 +20,22 @@ import { matchesAny } from "./files.ts";
  * The key holds every reached Kit code file plus the other files (data, native sources, configs) in or below the
  * directory of a reached file; a reached Kit project file (package.json, a tsconfig not only `extends`-ed,
  * vitest/gradle/swift project) reaches its whole directory, and a file name in a Kit string ("x.json") the module's
- * files of that name. `.kit/manifest.json` keys the step when it runs pinned code (a thin-vendoring stub, the
- * forwarder, the `kit-release` tool: the pinned revision is not in the tree) or when a reached file reads it.
+ * files of that name.
+ * The pinned revision (`.kit/pin`, thin vendoring) is read the same way where the files are known: a step input or a
+ * path below the link (`.kit/pin/core/mobile/ios`, a `file:` dependency under it), an `@kit/*` package the tree has no
+ * copy of, and a pinned file a step runs (a stub, the launcher with a literal Kit path, a contract test the tree
+ * lacks) reach those files of the revision the link points to, and what they import; the key holds their content, so
+ * a pin move re-runs the step only when one of them changed. `.kit/manifest.json` (the pin itself) keys the step
+ * where the files are not known: the bare link (an input, `readlink .kit/pin`, a path built from a variable), a path
+ * the revision does not hold or a revision not installed on this machine, the `kit-release` tool, a step that runs
+ * inside the link, a whole-Kit read; and when a reached file reads the manifest. A step whose inputs name paths below
+ * the link has declared what it reads of the revision: the bare link in one of its own (product) files no longer
+ * keys it by the pin.
  * Over-approximation is the rule: a mention that is not a read costs a re-run, a missed read is a false cache hit.
  */
 
 const KIT = "kit/core/";
-const KEY_EXCLUDE = ["kit/core/docs/**", "kit/core/**/*.md"];
+const KEY_EXCLUDE = ["kit/core/docs/**", "kit/core/**/*.md", ".kit/pin/docs/**", ".kit/pin/**/*.md"];
 const FORWARDER = "kit/core/config/bin/kit.ts";
 // a thin-vendoring stub (host/cli thin.ts) starts with this line: running it runs the pinned revision's file
 const STUB_MARK = "// Kit thin vendoring";
@@ -37,7 +46,15 @@ const LOCKFILES = new Set(["bun.lock", "bun.lockb", "package-lock.json", "pnpm-l
 const MANIFEST = ".kit/manifest.json";
 // the pin link (host/cli from-pin.ts): what it reaches is the pinned revision, keyed by the manifest
 const PIN_LINK = ".kit/pin";
-const PIN_PATH = /(?<![\w.-])\.kit\/pin(?![\w.-])/;
+const PIN_DIR = `${PIN_LINK}/`;
+const PIN_PATH = /(?<![\w.-])\.kit\/pin(?![\w.-])/g;
+// what follows the link in a path a file names (`.kit/pin/core/watch/js/src/cli.ts`); anything else is the bare link
+const PIN_REST = /^\/[A-Za-z0-9_@][A-Za-z0-9_.@\-/]*/;
+// the launcher with the Kit file it runs written out (`bun kit/core/config/bin/kit.ts [--optional] kit/core/<file>`)
+const FORWARD_CALL =
+  /kit\/core\/config\/bin\/kit\.ts["'`]?(?:\s+--optional)?\s+["'`]?(?:\.\/)?(kit\/core\/[A-Za-z0-9_.\-/]+)/g;
+/** A file of the vendored Kit or of the pinned revision (the part reach decides about). */
+const inKit = (f: string) => f.startsWith(KIT) || f.startsWith(PIN_DIR);
 const MAX_BYTES = 4 * 1024 * 1024;
 const TEXT_SKIP =
   /\.(png|jpe?g|gif|webp|ico|icns|pdf|zip|gz|zst|tar|woff2?|ttf|otf|mp[34]|mov|wav|webm|wasm|car|a|o|so|dylib|jar|keystore|p12)$/i;
@@ -93,8 +110,14 @@ interface Refs {
   everything: boolean;
   /** reads .kit/manifest.json */
   manifest: boolean;
-  /** runs pinned code: a stub, the forwarder named outside the Kit, or the host `kit-release` tool */
+  /** runs pinned code no file names: the forwarder without a literal Kit path, or the host `kit-release` tool */
   pin: boolean;
+  /** names the bare pin link (`readlink .kit/pin`, a path built from it): any file of the pinned revision */
+  link: boolean;
+  /** paths below the pin link (`.kit/pin/<path>`, repo-relative): files of the pinned revision */
+  pins: string[];
+  /** Kit files the launcher is told to run (`kit.ts kit/core/<file>`): the pinned revision's in a thin repo */
+  forwards: string[];
   /** a thin-vendoring stub: running it (not reading it) runs the pinned revision's file */
   stub: boolean;
   /** imports a package from outside the tree (node_modules: the product's lockfile decides what it is) */
@@ -119,6 +142,9 @@ const NONE: Refs = {
   everything: false,
   manifest: false,
   pin: false,
+  link: false,
+  pins: [],
+  forwards: [],
   bare: false,
   stub: false,
   impure: false,
@@ -171,6 +197,10 @@ interface Tree {
   pkgDirs: Map<string, string>;
   /** modules come from the pin (manifest `kit.fromPin`, or the `.kit/pin` link is listed) */
   fromPin: boolean;
+  /** thin vendoring (`kit.vendor: "sdk"`): the launcher runs the pinned revision's file, never a copy in the tree */
+  thin: boolean;
+  /** module directories of the pinned revision (`.kit/pin/core/<id>`, `.kit/pin/host/<id>`), longest first */
+  pinModuleDirs: string[];
   /** per file: its refs and the size:mtime they were read at (a step that rewrites a file mid-run is seen) */
   refs: Map<string, { sig: string; r: Refs }>;
 }
@@ -178,20 +208,70 @@ interface Tree {
 // one per file list (a gate run lists the tree once): module layout and file reads are shared by every step
 const trees = new WeakMap<string[], Tree>();
 
+const PIN_SKIP = new Set(["node_modules", ".git"]);
+// per installed revision (its real path): an installed revision never changes
+const pinnedLists = new Map<string, string[]>();
+
+/**
+ * Files of the revision the pin link points to, as `.kit/pin/<path>`. Empty when the link does not lead to a
+ * directory here (a machine without that revision): every read through the link then keys the step by the pin.
+ */
+function pinnedFiles(root: string): string[] {
+  let real: string;
+  try {
+    real = realpathSync(join(root, PIN_LINK));
+  } catch {
+    return [];
+  }
+  const known = pinnedLists.get(real);
+  if (known) return known;
+  const out: string[] = [];
+  const walk = (dir: string, rel: string) => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      if (e.isDirectory()) {
+        if (!PIN_SKIP.has(e.name)) walk(join(dir, e.name), `${rel}${e.name}/`);
+      } else if (e.isFile()) out.push(`${rel}${e.name}`);
+    }
+  };
+  try {
+    walk(real, PIN_DIR);
+  } catch {
+    return [];
+  }
+  pinnedLists.set(real, out);
+  return out;
+}
+
+/** The pinned revision's files for a `kit/core/<id>/<rest>` path (host modules live under `host/`, SDKs under `core/`). */
+function pinnedOf(t: Tree, path: string): string[] {
+  const m = /^(?:\.\/)?kit\/core\/(.+)$/.exec(posix.normalize(path));
+  if (!m) return [];
+  return ["host", "core"].map((lane) => `${PIN_DIR}${lane}/${m[1]}`).filter((f) => t.files.has(f));
+}
+
 function tree(root: string, files: string[]): Tree {
   let t = trees.get(files);
   if (t && t.root === root) return t;
   const sorted = [...files].sort();
   const dirs = new Set<string>();
+  const pinDirs = new Set<string>();
   let fromPin = false;
+  let thin = false;
   try {
     const manifest = JSON.parse(readFileSync(join(root, MANIFEST), "utf8")) as {
       modules?: Record<string, unknown>;
-      kit?: { fromPin?: unknown };
+      kit?: { fromPin?: unknown; vendor?: unknown };
     };
-    for (const m of Object.keys(manifest.modules ?? {})) dirs.add(`${KIT}${m}`);
+    for (const m of Object.keys(manifest.modules ?? {})) {
+      dirs.add(`${KIT}${m}`);
+      for (const lane of ["core", "host"]) pinDirs.add(`${PIN_DIR}${lane}/${m}`);
+    }
     fromPin = Array.isArray(manifest.kit?.fromPin) && manifest.kit.fromPin.length > 0;
+    thin = manifest.kit?.vendor === "sdk";
   } catch {}
+  // the files of the pinned revision, as the paths a product names them by (git lists the link only)
+  const pinned = sorted.includes(PIN_LINK) ? pinnedFiles(root) : [];
+  const all = pinned.length ? [...sorted, ...pinned].sort() : sorted;
   for (const f of sorted) if (f.startsWith(KIT)) dirs.add(f.split("/").slice(0, 3).join("/"));
   const pkgDirs = new Map<string, string>();
   for (const f of sorted)
@@ -202,11 +282,13 @@ function tree(root: string, files: string[]): Tree {
       } catch {}
   t = {
     root,
-    files: new Set(sorted),
-    sorted,
+    files: new Set(all),
+    sorted: all,
     moduleDirs: [...dirs].sort((a, b) => b.length - a.length),
     pkgDirs,
     fromPin: fromPin || sorted.includes(PIN_LINK),
+    thin,
+    pinModuleDirs: [...pinDirs].sort((a, b) => b.length - a.length),
     refs: new Map(),
   };
   trees.set(files, t);
@@ -215,6 +297,14 @@ function tree(root: string, files: string[]): Tree {
 
 /** Module directory of a Kit file: the longest manifest module that holds it. */
 function moduleOf(t: Tree, file: string): string | null {
+  if (file.startsWith(PIN_DIR)) {
+    for (const dir of t.pinModuleDirs) if (file.startsWith(`${dir}/`)) return dir;
+    // `.kit/pin/packages/@kit/<name>`, else `.kit/pin/<lane>/<id>`
+    return file
+      .split("/")
+      .slice(0, file.startsWith(`${PIN_DIR}packages/`) ? 5 : 4)
+      .join("/");
+  }
   if (!file.startsWith(KIT)) return null;
   for (const dir of t.moduleDirs) if (file.startsWith(`${dir}/`)) return dir;
   return file.split("/").slice(0, 3).join("/");
@@ -300,11 +390,16 @@ function scan(file: string, text: string, base: string): Refs {
     else if (!/^(node|bun):|^\//.test(spec)) bare = true;
   }
   // mentions: only those left in the code (comments dropped)
-  const kitFile = file.startsWith(KIT);
+  const kitFile = inKit(file);
   const code = file ? codeOf(file, text) : text;
   for (const m of code.matchAll(KIT_PATH)) paths.push(m[0]);
   for (const m of code.matchAll(KIT_PKG)) pkgs.push(m[0]);
-  for (const m of code.matchAll(REL)) paths.push(posix.join(base, m[0]));
+  // (a relative path through the pin link is read as a path below the link, whatever directory it starts from)
+  for (const m of code.matchAll(REL)) if (!/(^|\/)\.kit\/pin(\/|$)/.test(m[0])) paths.push(posix.join(base, m[0]));
+  const through = pinRefs(code);
+  // the launcher runs the Kit file it is told to; named any other way, what it runs is not known
+  const forwards = kitFile ? [] : [...code.matchAll(FORWARD_CALL)].map((m) => m[1] as string);
+  const launcher = !kitFile && code.split(FORWARDER).length - 1 > forwards.length;
   const dirs = [...code.matchAll(SEGMENTS)].map((m) => (m[1] ? `${KIT}${m[1]}` : "kit/core"));
   const names = kitFile && JS.test(file) ? [...code.matchAll(BASENAME)].map((m) => m[1] as string) : [];
   // a computed import: in the Kit its module; in a product file the whole Kit when it may leave the directory
@@ -327,9 +422,11 @@ function scan(file: string, text: string, base: string): Refs {
     : [];
   const stub = text.split("\n", 3).some((l) => l.startsWith(STUB_MARK));
   // the host tool that runs a pinned file: a command word in scripts, a spawned program name in JS/TS
+  // (its subcommands that manage installed revisions run nothing of one: an error text naming
+  // `kit-release install` is no run)
   const release = JS.test(file)
     ? /["'`]kit-release["'`]|\bkit-release\s+(exec|run)\b/.test(code)
-    : /\bkit-release\b/.test(code);
+    : /\bkit-release\b(?!\s+(?:install|check|list|prune|sync|peers|upkeep)\b)/.test(code);
   return {
     paths: paths.filter((p) => !solo.includes(posix.normalize(p))),
     specs,
@@ -342,9 +439,12 @@ function scan(file: string, text: string, base: string): Refs {
     everything: escapes,
     manifest: MANIFEST_READ.test(code),
     // the forwarder itself only runs pinned code for a caller: a stub (marked) or a product file naming it
-    // so does a path through the pin link (host/cli from-pin.ts: a module from the pin, native code by path or the
-    // `file:` package a package.json names)
-    pin: (release && file !== FORWARDER) || (!kitFile && code.includes(FORWARDER)) || PIN_PATH.test(code),
+    pin: (release && file !== FORWARDER) || launcher,
+    // a path through the pin link (host/cli from-pin.ts: a module from the pin, native code by path or the `file:`
+    // package a package.json names)
+    link: through.link,
+    pins: through.pins,
+    forwards,
     stub,
     bare,
     impure:
@@ -354,6 +454,18 @@ function scan(file: string, text: string, base: string): Refs {
     words: SCRIPT.test(file) || !file ? [...code.matchAll(WORD)].map((m) => m[1] as string) : [],
     root: KIT_ROOT.test(code),
   };
+}
+
+/** Mentions of the pin link in a text: the paths below it, and whether the bare link is named. */
+function pinRefs(code: string): { pins: string[]; link: boolean } {
+  const pins: string[] = [];
+  let link = false;
+  for (const m of code.matchAll(PIN_PATH)) {
+    const rest = PIN_REST.exec(code.slice((m.index ?? 0) + m[0].length, (m.index ?? 0) + m[0].length + 400));
+    if (rest) pins.push(`${PIN_LINK}${rest[0]}`);
+    else link = true;
+  }
+  return { pins, link };
 }
 
 function refsOf(t: Tree, file: string): Refs {
@@ -388,7 +500,8 @@ function refsOf(t: Tree, file: string): Refs {
       const values = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"].flatMap((f) =>
         Object.values(pkg[f] ?? {}),
       );
-      r = { ...scanned, deps, pin: scanned.pin || values.some((v) => typeof v === "string" && PIN_PATH.test(v)) };
+      const through = pinRefs(values.filter((v) => typeof v === "string").join("\n"));
+      r = { ...scanned, deps, link: scanned.link || through.link, pins: [...scanned.pins, ...through.pins] };
     } catch {
       r = scan(file, text, posix.dirname(file));
     }
@@ -474,23 +587,38 @@ export function kitReach(root: string, step: ReachStep, files: string[]): KitRea
   // files named one by one (a command, a script word, a path to the file): a stub reached so runs; a stub reached
   // only as part of a directory (a module, a project, an alias) is read, not run (stubs refuse to be imported)
   const named = new Set<string>();
+  const byPin = (why: string) => {
+    if (pin) return;
+    pin = true;
+    via.pin = why;
+  };
+  // inputs below the link say what the step reads of the pinned revision: the bare link named by one of its own
+  // (product) files is then no read of the rest
+  const declared = (step.inputs ?? []).some((g) => g.startsWith(PIN_DIR));
+  const bareLink = (file: string) => {
+    if (!declared || inKit(file)) byPin(file);
+  };
   const add = (f: string, alone = false, name = false) => {
     if (name) named.add(f);
     if (reached.has(f)) return;
     reached.add(f);
-    // the pin link or a path under it: the pinned revision (git lists the link only, never what it reaches)
-    if ((f === PIN_LINK || f.startsWith(`${PIN_LINK}/`)) && !pin) {
-      pin = true;
-      via.pin = `${f} <- ${from}`;
-    }
+    // the pin link itself: the pinned revision, whatever it holds (a path below it is a file of that revision)
+    if (f === PIN_LINK) byPin(`${f} <- ${from}`);
     if (alone) solo.add(f);
     reachedFrom.set(f, from);
     queue.push(f);
     const m = moduleOf(t, f);
     if (m && !modules.has(m)) {
       modules.add(m);
-      via[m.slice(KIT.length)] = `${f} <- ${from}`;
+      via[m.startsWith(KIT) ? m.slice(KIT.length) : m] = `${f} <- ${from}`;
     }
+  };
+  // a Kit file run from the pinned revision (a stub, the launcher's argument, a file the thin tree lacks): that
+  // revision's file when it is here, else the pin
+  const addPinned = (path: string, why: string) => {
+    const hit = pinnedOf(t, path);
+    if (!hit.length) byPin(why);
+    for (const f of hit) add(f, false, true);
   };
   const addAll = (dir: string) => {
     for (const g of under(t, dir)) add(g);
@@ -498,12 +626,21 @@ export function kitReach(root: string, step: ReachStep, files: string[]): KitRea
   const addRefs = (r: Refs) => {
     // another product file is followed only from code or a script (a script that sources another); a product
     // config file (tsconfig references, workspace lists) names files it does not run
-    const follow = from === "(step)" || from.startsWith(KIT) || JS.test(from) || SCRIPT.test(from);
+    const follow = from === "(step)" || inKit(from) || JS.test(from) || SCRIPT.test(from);
     for (const p of r.paths) {
       const hit = resolvePath(t, p, true);
       for (const f of hit)
-        if (follow || f.startsWith(KIT)) add(f, false, hit.length === 1 && !under(t, posix.normalize(p)).length);
+        if (follow || inKit(f)) add(f, false, hit.length === 1 && !under(t, posix.normalize(p)).length);
     }
+    // a path below the pin link: those files of the pinned revision; one it does not hold (or no revision here): the pin
+    for (const p of r.pins) {
+      const hit = resolvePath(t, p, true).filter((f) => f.startsWith(PIN_DIR));
+      if (!hit.length) byPin(`${p} <- ${from}`);
+      for (const f of hit) add(f);
+    }
+    if (r.link) bareLink(from);
+    if (t.thin) for (const p of r.forwards) addPinned(p, `${p} <- ${from}`);
+    else if (r.forwards.length) byPin(from);
     for (const p of r.specs) {
       const hit = resolvePath(t, p);
       for (const f of hit) add(f);
@@ -511,12 +648,13 @@ export function kitReach(root: string, step: ReachStep, files: string[]): KitRea
       if (m) addAll(m); // a Kit import that names no file: its whole module
     }
     for (const p of r.solo) if (t.files.has(p)) add(p, !reached.has(p));
-    // a package the tree has no copy of, in a product taking modules from the pin: it comes from the pinned revision
+    // a package the tree has no copy of, in a product taking modules from the pin: the pinned revision's package
     const fromRevision = (name: string) => {
-      if (t.fromPin && !t.pkgDirs.has(name.split("/").slice(0, 2).join("/")) && !pin) {
-        pin = true;
-        via.pin = `${name} <- ${from}`;
-      }
+      const pkg = name.split("/").slice(0, 2).join("/");
+      if (!t.fromPin || t.pkgDirs.has(pkg)) return;
+      const all = under(t, `${PIN_DIR}packages/${pkg}`);
+      if (!all.length) byPin(`${name} <- ${from}`);
+      for (const f of all) add(f);
     };
     for (const d of r.deps) {
       fromRevision(d);
@@ -536,43 +674,32 @@ export function kitReach(root: string, step: ReachStep, files: string[]): KitRea
         if (t.files.has(f) && (follow || f.startsWith(KIT))) add(f, false, true);
       }
     if (r.root) addAll("kit/core");
+    // a file of the pinned revision that builds Kit paths from segments or a root: which of its files, not known
+    if (from.startsWith(PIN_DIR) && (r.root || r.dirs.length)) byPin(`${from} (computed Kit path)`);
     if (r.manifest) manifest = true;
     if (r.bare) bare = true;
     if (r.impure) impure = true;
     if (r.everything) {
       addAll("kit/core");
-      if (!pin) via.pin = `everything <- ${from}`;
-      pin = true;
+      byPin(`everything <- ${from}`);
     }
-    if (r.pin && !pin) {
-      pin = true;
-      via.pin = `${from}`;
-    }
+    if (r.pin) byPin(from);
   };
   // seeds: the command (paths relative to the step's directory), the package scripts it runs, the input files
   const commandFiles = (text: string, dir: string) => {
     const r = scan("", text, dir);
     addRefs(r);
     // a Kit file the command runs that this tree does not hold runs from the pin (a thin copy's contract test)
-    if (r.paths.some((p) => p.startsWith(KIT) && !resolvePath(t, p).length) && !pin) {
-      pin = true;
-      via.pin = `missing ${text.slice(0, 60)}`;
-    }
+    for (const p of r.paths)
+      if (p.startsWith(KIT) && !resolvePath(t, p).length) addPinned(p, `missing ${text.slice(0, 60)}`);
     for (const tok of text.split(/[\s"'`;&|()=]+/)) {
       const p = posix.join(dir, tok);
       if (tok && t.files.has(p)) add(p, false, true);
     }
   };
-  // a step that runs inside the pinned revision, or names the link (or a path under it) as an input
-  if (
-    (cwd === PIN_LINK ||
-      cwd.startsWith(`${PIN_LINK}/`) ||
-      (step.inputs ?? []).some((g) => g === PIN_LINK || g.startsWith(`${PIN_LINK}/`))) &&
-    !pin
-  ) {
-    pin = true;
-    via.pin = "(step: .kit/pin)";
-  }
+  // a step that runs inside the pinned revision, or names the link itself as an input
+  if (cwd === PIN_LINK || cwd.startsWith(PIN_DIR) || (step.inputs ?? []).some((g) => g === PIN_LINK))
+    byPin("(step: .kit/pin)");
   commandFiles(step.run, cwd);
   const dirs = new Set([cwd, ...[...step.run.matchAll(CWD_ARG)].map((m) => posix.join(cwd, m[1] as string))]);
   // package scripts a command or a reached script runs (`bun run build` -> `sh build.sh` -> `bun run generate`)
@@ -598,8 +725,13 @@ export function kitReach(root: string, step: ReachStep, files: string[]): KitRea
   // kit.config.ts as an input re-keys the step (it holds the step) but is no read; its imports count only when a
   // file the step reads names it
   let config = /kit\.config/.test(step.run);
-  for (const f of t.sorted)
-    if (!CONFIG_FILES.has(f) && matchesAny(f, step.inputs ?? [])) {
+  // inputs below the link: the files of the pinned revision they match (one that matches none: the pin)
+  const pinGlobs = (step.inputs ?? []).filter((g) => g.replace(/^!/, "").startsWith(PIN_DIR));
+  const below = pinGlobs.length ? under(t, PIN_LINK).filter((f) => matchesAny(f, pinGlobs)) : [];
+  for (const g of pinGlobs)
+    if (!g.startsWith("!") && !below.some((f) => matchesAny(f, [g]))) byPin(`(step: ${g} names no file here)`);
+  for (const f of [...t.sorted.filter((f) => !f.startsWith(PIN_DIR)), ...below])
+    if (!CONFIG_FILES.has(f) && (f.startsWith(PIN_DIR) || matchesAny(f, step.inputs ?? []))) {
       from = f;
       add(f);
     }
@@ -611,14 +743,14 @@ export function kitReach(root: string, step: ReachStep, files: string[]): KitRea
       if (r.bare) bare = true;
       if (r.impure) impure = true;
       if (r.manifest) manifest = true;
-      if ((r.pin || (r.stub && named.has(f))) && !pin) {
-        pin = true;
-        via.pin = `${f} <- ${reachedFrom.get(f) ?? "?"}`;
-      }
+      if (r.pin) byPin(`${f} <- ${reachedFrom.get(f) ?? "?"}`);
+      // a stub that is run runs the pinned revision's file of its path
+      if (r.stub && named.has(f)) addPinned(f, `${f} <- ${reachedFrom.get(f) ?? "?"}`);
       // a package.json read alone (a declared dependency) is resolution data, not a list of files the step reads;
       // a tsconfig read alone (`extends`) still brings its own paths and aliases
-      addRefs(solo.has(f) && f.endsWith("package.json") ? NONE : r);
-      if (!config && !f.startsWith(KIT) && mentionsConfig(t, f)) config = true;
+      // (what it names of the pinned revision counts either way)
+      addRefs(solo.has(f) && f.endsWith("package.json") ? { ...NONE, link: r.link, pins: r.pins } : r);
+      if (!config && !inKit(f) && mentionsConfig(t, f)) config = true;
       const text = SCRIPT.test(f) ? readText(t, f) : null;
       if (text && text !== TOO_BIG && text.match(RUN_SCRIPT)) {
         const code = codeOf(f, text);
@@ -645,7 +777,7 @@ export function kitReach(root: string, step: ReachStep, files: string[]): KitRea
   }
   return {
     modules: [...modules].sort(),
-    files: [...reached].filter((f) => f.startsWith(KIT)).sort(),
+    files: [...reached].filter(inKit).sort(),
     pin,
     manifest,
     via,
@@ -668,7 +800,7 @@ export function kitKeyFiles(root: string, step: ReachStep, files: string[]): str
     return false;
   };
   const out = t.sorted.filter((f) => {
-    if (!f.startsWith(KIT) || matchesAny(f, KEY_EXCLUDE)) return false;
+    if (!inKit(f) || matchesAny(f, KEY_EXCLUDE)) return false;
     if (hit.has(f)) return true;
     const m = moduleOf(t, f);
     return m !== null && dirs.has(m) && !JS.test(f) && inHitDir(f);
@@ -681,6 +813,9 @@ export function kitKeyFiles(root: string, step: ReachStep, files: string[]): str
 export function kitModuleOf(root: string, files: string[], path: string): string | null {
   return moduleOf(tree(root, files), path);
 }
+
+/** The pin link: it moves with every Kit update; the files a step reads below it are keyed by content. */
+export const PIN_LINK_PATH = PIN_LINK;
 
 /** True when a file of the tree is inside the vendored Kit or is the manifest (the part reach decides about). */
 export function isKitFile(f: string): boolean {
@@ -707,5 +842,7 @@ export function sharedKeyParts(
   if (tree(root, files).files.has("bunfig.toml")) return null;
   const reach = kitReach(root, step, files);
   if (reach.pin || reach.manifest || reach.bare || reach.impure || !reach.modules.length) return null;
+  // a test run from the pinned revision runs with this product's packages: never shared
+  if (reach.files.some((f) => f.startsWith(PIN_DIR))) return null;
   return kitKeyFiles(root, step, files);
 }

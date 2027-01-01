@@ -1,8 +1,9 @@
 import { Database } from "bun:sqlite";
 import { afterAll, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir, userInfo } from "node:os";
 import { join, resolve } from "node:path";
+import { Ledger, testOnMachineState } from "./src/ledger.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "kit-ledger-lock-"));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
@@ -31,4 +32,14 @@ test("a runner opening the ledger while another holds its write lock waits inste
   expect(err).not.toContain("database is locked");
   expect(code).toBe(0);
   expect((await new Response(child.stdout).text()).trim()).toBe("wal");
+});
+
+test("a test never opens the machine's own ledger, whatever HOME says: it fails before anything is written", () => {
+  const real = join(userInfo().homedir, ".local", "state", "kit-autopilot", "ledger.db");
+  expect(process.env.NODE_ENV).toBe("test");
+  expect(() => new Ledger(real)).toThrow("a test must not open the machine's ledger");
+  expect(() => Ledger.open(join(userInfo().homedir, ".local", "state", "kit-autopilot"))).toThrow("its own state dir");
+  // a runner outside a test, and a test with its own state dir, are not held
+  expect(testOnMachineState(real, {})).toBe(false);
+  expect(testOnMachineState(join(tmp, "ledger.db"))).toBe(false);
 });

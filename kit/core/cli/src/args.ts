@@ -311,7 +311,7 @@ export const COMMANDS: CommandSpec[] = [
   {
     name: "forge",
     usage:
-      "kit forge auth | pr create|view|list|merge|close | status set|get|require <sha> | release create <tag> | repo info|protection [--repo <url>]",
+      "kit forge auth | pr create|view|list|merge|close | status set|get|require <sha> | release create <tag> | repo info|protection | branch delete <name> [--repo <url>]",
     summary:
       "The repo's git host (GitHub or Forgejo/Gitea, picked from origin or kit.config.ts forge): PRs, commit statuses, releases",
     options: [
@@ -327,7 +327,10 @@ export const COMMANDS: CommandSpec[] = [
       flag("--merge", "pr merge: merge commit"),
       flag("--delete-branch", "pr merge, pr close: delete the head branch after it"),
       opt("--comment", "pr close: comment that says why"),
-      opt("--head-sha", "pr merge: refuse unless the PR head is this commit (error head-moved)"),
+      opt(
+        "--head-sha",
+        "pr merge: refuse unless the PR head is this commit (error head-moved); branch delete: the tip the branch must still be at",
+      ),
       flag(
         "--no-gate",
         "pr merge: never run `kit gate full` here when the head lacks a required green kit/gate-full (default: run it, cached)",

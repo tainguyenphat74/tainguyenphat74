@@ -179,14 +179,19 @@ export function toDigest(ledger: Ledger, s: Settings, task: Task, now = Date.now
   const existing = ledger.getRun(id);
   if (existing) return existing;
   const what = task.type === "operator" ? r.action || r.detail : r.detail || `${r.status}/${r.outcome}`;
+  // What a security run could not finish is the input of the job's next run (its precheck opens a session for a
+  // leftover, `openAsks` puts it in the prompt), not a digest line nobody works on. A tainted ask stays a digest line.
+  const next = task.type === "operator" && r.kind === "security" && !task.why && !!r.action;
   const row: RunRecord = {
     ...r,
     run_id: id,
     host: s.host,
     model: null,
     status: task.type === "operator" ? "ok" : "failed",
-    outcome: TO_DIGEST,
-    detail: `not agent work (${task.why ?? `${r.kind} is not a signal job`}): ${what}`.slice(0, 1000),
+    outcome: next ? "handed_off" : TO_DIGEST,
+    detail: next
+      ? "left over by the security run: input of the job's next run"
+      : `not agent work (${task.why ?? `${r.kind} is not a signal job`}): ${what}`.slice(0, 1000),
     started_at: now,
     ended_at: now,
     timeout_s: 0,
@@ -199,8 +204,8 @@ export function toDigest(ledger: Ledger, s: Settings, task: Task, now = Date.now
     cost_usd: 0,
     phases: {},
     summary: (r.summary || what).slice(0, 300),
-    action: "",
-    handoff: "",
+    action: next ? r.action.slice(0, 2000) : "",
+    handoff: next ? NEXT_RUN : "",
   };
   ledger.upsertRun(row);
   queueRunEvent(ledger, s, row);

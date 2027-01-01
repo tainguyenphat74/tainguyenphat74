@@ -933,7 +933,7 @@ function boxUsers(name: "passwd" | "group", line: (id: number) => string): strin
 }
 
 /** The dirs every box needs besides its copy of the tree: its lib (inner.ts + the drivers), its root, its /etc/hosts. */
-export function furnish(c: BoxConfig, b: Reserved, extra: string[] = []): void {
+export function furnish(c: BoxConfig, b: Reserved): void {
   // systemd 259 ID-maps new root:root private state directories on their managed mount, but not on the raw
   // BindPaths/BindReadOnlyPaths sourced below that directory. A root-owned, non-root-group state directory
   // selects systemd's backward-compatible on-disk DynamicUser ownership handoff instead. The 0700 state
@@ -965,8 +965,6 @@ export function furnish(c: BoxConfig, b: Reserved, extra: string[] = []): void {
       },
     });
   copy(c.drivers, join(b.state, "lib", "agent-hosts"));
-  // the runner's own code a phase runs inside (rebase.ts): this module's `src`, never the tree's
-  for (const e of extra) copy(join(import.meta.dir, "..", e), join(b.state, "lib", "src", e));
 }
 
 /** Throw away a box's dirs (only once its unit is confirmed gone; an unconfirmed one is left for the sweep). */

@@ -21,8 +21,10 @@ shared telemetry events or the update gate. Rules: `kit/core/docs/standards/appc
   `projectDir` ("can't be written to"): the build script copies the revision's `core/watch` + `core/mobile/android`
   once per revision to `$BUILD_ROOT/kit-pin/<sha>` (tmp dir + mv, keep 3) and exports `KIT_PIN_GRADLE`;
   settings.gradle.kts uses `file((System.getenv("KIT_PIN_GRADLE") ?: "../../.kit/pin") + "/core/mobile/android/kitmobile")`.
-  Copy `core/watch` whole: the Kotlin contract test reads `../../core-events.json`. Name the pin path in the native
-  gate steps' inputs as `.kit/pin`; `swift test` of a pinned package needs `--scratch-path`.
+  Copy `core/watch` whole: the Kotlin contract test reads `../../core-events.json`. Name in each native gate step's
+  inputs the pinned folders it reads (`.kit/pin/core/mobile/ios/**`, `.kit/pin/core/watch/**`), not the bare
+  `.kit/pin`: the bare link re-runs the step on every kit update (`gates.md` rule 4); `swift test` of a pinned
+  package needs `--scratch-path`.
 - Telemetry: implement `TelemetrySink` once on top of the app's telemetry client and pass `KitTelemetry(sink)`.
   Keep existing event names the app already sends: a rename breaks funnels.
 

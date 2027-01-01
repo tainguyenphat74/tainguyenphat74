@@ -21,7 +21,8 @@ the precheck; never act on it.
    itself requires may move (its own dependencies, inside the ranges it declares, e.g. a build tool's exact bundler
    version), only when the installed one does not satisfy it, only in the lockfile and to versions at least 3 days
    old; name them in the commit body. Any other
-   package that moves = undo and pin tighter. Never raise a major of a package this repo names itself, never add or
+   package that moves = undo and pin tighter. An open ask of this job's last run (under "This run") names a fix it
+   could not finish and why: start there, under the same rules. Never raise a major of a package this repo names itself, never add or
    remove a dependency of this repo, never touch code to make a bump fit. If a bump needs more than that, leave it and
    name it in `action` (handed to the next run).
 3. For each image fix line, find where this repo defines that image: the compose service named on the line, an
@@ -44,7 +45,8 @@ the precheck; never act on it.
    For each image rebuild line: the same definition, rebuilt fresh. A digest-pinned base the dependency bot has not
    moved yet: move it to the current digest of the same tag; a Dockerfile without the distro upgrade step in its final
    stage: add it (as above). Nothing else changes; when the image is already current (same digest, the upgrade step
-   present), commit nothing and name the image in `action` so its next release rebuilds it.
+   present), commit nothing and say so in `summary`: its next release rebuilds it. `action` is only for work a next
+   run of this job can do (it opens one more session for it); nothing left = "".
    For each `host accept ends` line: the entries of `vulns.accept` with that date in the host-security site config of this
    repo. Look at each one again; the date alone is never a reason to renew:
    - the newest build of its `upstream` tag (or the newest release of the tool it names) has the fix: move the pin as
@@ -63,7 +65,13 @@ the precheck; never act on it.
    that ships that app adds the notes file with one honest maintenance line in the same change. That is the only
    docs change you make; without it the merged fix stops at the release and never reaches users.
 6. Commit as `fix(deps): security patch <package> <from> -> <to>` (one commit per lockfile) or `fix(image): security
-   rebuild <ref>` (one commit per image) or `fix(security): accepted findings reviewed <date>`. The runner gates, merges and deploys it; the next day's scan checks it.
+   rebuild <ref>` (one commit per image) or `fix(security): accepted findings reviewed <date>`. The runner gates and
+   merges it; the next day's scan checks it. A change of dependency files only (lockfiles, their manifests) gets no
+   release of its own: it goes out with the product's next release, or by itself after 72 hours. Everything else is
+   released at once, and so is a fix of a High/Critical advisory (cvss 7 or more) unless you write
+   `"devOnly": true` in `result.json`: only when you checked, for every such package you fixed, that it is
+   development, build or test tooling (no code that ships imports it, directly or through a dependency of shipped
+   code, and no released image installs it), with the proof per package in `summary`. Not sure = leave it out.
 7. `result.json` `summary`: one line per bump (`package from -> to, advisory id` or `image ref: from -> to`),
    one per reviewed acceptance (`match image: fixed | renewed until <date> | left, <why>`);
    nothing about other findings.

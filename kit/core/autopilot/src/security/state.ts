@@ -6,7 +6,8 @@
  * The owner's digest lists findings first seen since the last digest (`digestLines`, called by `report.ts`).
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { isLockfile } from "../../../gates/src/security/scan.ts";
 
 export type FindingKind = "secret" | "log-secret" | "vuln" | "host" | "tool" | "image" | "fixed";
 
@@ -17,7 +18,7 @@ export interface Finding {
   /** One redacted line for people and the agent. */
   text: string;
   /** vuln only: a fix the job applies on its own: same major.minor, or (`minor`) same major for High/Critical. */
-  patch?: { name: string; from: string; to: string; source: string; minor?: true };
+  patch?: { name: string; from: string; to: string; source: string; minor?: true; high?: true };
   /** secret only: the value equals a live secret of this host (hash match). */
   live?: boolean;
   /** image only: a running image of this product with fixable High/Critical packages (`images.ts`); `capped` = the
@@ -46,6 +47,32 @@ export interface SecurityState {
   attempts: Record<string, number[]>;
   /** First time each minor fix target (lockfile|package|from|to) was offered: the 72 h hold counts from it. */
   fixSeen?: Record<string, number>;
+  /** A merged fix that waits for the product's next release (`rides`): the oldest merge time and the newest commit. */
+  riding?: { at: number; commit: string };
+}
+
+/** A fix that rides the next release is released by itself once it waited this long. */
+export const RIDE_MAX_MS = 72 * 3600_000;
+
+/** Manifests a dependency fix may touch beside its lockfile (an override or a resolution entry). */
+const MANIFESTS = new Set(["package.json", "pyproject.toml", "Pipfile", "Gemfile", "composer.json", "pubspec.yaml"]);
+
+/**
+ * Does a merged security fix wait for the product's next release instead of getting one of its own? Only a change
+ * of dependency files (lockfiles, the manifests beside them, notes in Markdown), and when the scan offered a
+ * High/Critical fix only with the session's word that the package never runs in the released product (`devOnly`).
+ * Anything else (an image, a config, an unreadable change) is released now.
+ */
+export function rides(files: string[], high: boolean, devOnly: boolean): boolean {
+  const dependency = (f: string) => isLockfile(f) || MANIFESTS.has(basename(f)) || /\.md$/i.test(f);
+  return files.some(isLockfile) && files.every(dependency) && (!high || devOnly);
+}
+
+/** Notes a merged fix that rides: the 72 h count from the oldest one still waiting. */
+export function noteRiding(stateDir: string, product: string, commit: string, now = Date.now()) {
+  const st = readState(stateDir, product);
+  st.riding = { at: st.riding?.at ?? now, commit };
+  writeState(stateDir, product, st);
 }
 
 export interface SecurityReport {

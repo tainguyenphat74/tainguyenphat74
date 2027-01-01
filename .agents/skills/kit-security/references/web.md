@@ -16,6 +16,9 @@
   add Turnstile and payment origins only where used; compose with the support-chat helper's sources. Worked example,
   Permissions-Policy and the test: `kit/core/security/README.md` "Website header policy".
 - A meta tag cannot set `frame-ancestors`: headers only.
+- Signed-in app: every answer carries `frame-ancestors 'self'` and `X-Frame-Options: SAMEORIGIN`. A static app sets
+  them in `public/_headers` (the pack's `client/public/_headers`); an app behind its own Worker or proxy sets them
+  there. Verify on the live name: the page and an unknown path both answer with the two headers.
 
 ## Rate limits (rows 13-17)
 - Workers: one `ratelimits` binding per bucket in `wrangler.jsonc` (namespace per app + env + bucket, previews too);

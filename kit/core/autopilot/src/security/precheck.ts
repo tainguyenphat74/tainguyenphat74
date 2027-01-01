@@ -30,7 +30,12 @@
  * Accepted scan findings about to end (the host-security module's `vuln.accept.ends.<date>` item, 7 days ahead) open a
  * session too, capped like a patch fix: nobody else works that line, and the day after its date every finding is back.
  *
- * Exit 0 = a patch-level or image fix or an ending acceptance waits (agent session), 1 = nothing for an agent (findings go to the digest), 2 = cannot
+ * A session opens only for news: a fix that had none yet. A fix that had one gets its second only when that session
+ * left work (an ask handed to the next run, or a failed session); a scan that shows the same lines again opens none.
+ * A merged fix of dependency files rides the product's next release (`state.ts` `rides`); one still unreleased after
+ * 72 h is released by itself (`KIT_RELEASE_PENDING:`, no session).
+ *
+ * Exit 0 = a patch-level or image fix or an ending acceptance waits (agent session) or a merged fix is due for its release, 1 = nothing for an agent (findings go to the digest), 2 = cannot
  * tell (the runner treats it as a machine failure).
  */
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
@@ -41,14 +46,15 @@ import { findTool } from "../../../gates/src/security/tools.ts";
 import { loadSettings } from "../config.ts";
 import { hostSetting } from "../keywords.ts";
 import { Ledger } from "../ledger.ts";
+import { openAsks } from "../outbox.ts";
 import { deliver, reportUrgent } from "../report.ts";
 import type { Settings } from "../types.ts";
 import { IMAGE_MAX_AGE_DAYS, imageFindings, readVulnsReport, VULNS_REPORT } from "./images.ts";
-import { type Finding, readState, writeReport, writeState } from "./state.ts";
+import { type Finding, RIDE_MAX_MS, readState, writeReport, writeState } from "./state.ts";
 
 export type PrecheckResult = { code: 0 | 1 | 2; line: string };
 
-/** The agent gets at most this many sessions per patch fix in 7 days; then the fix stays a digest line. */
+/** The agent gets at most this many sessions per fix, the second only for a leftover; then it stays a digest line. */
 export const FIX_ATTEMPTS = 2;
 /** A same-major (minor) upgrade waits this long after it was first seen: a fresh "fixed" release is a supply-chain
  * risk, and it goes to deploy without a person. */
@@ -80,6 +86,37 @@ export interface PrecheckDeps {
   urgent?: (s: Settings, u: { id: string; title: string; kind: string; what: string }) => Promise<boolean | unknown>;
   /** The host's rotation command (tests). */
   rotate?: (cmd: string, hashes: string[]) => Map<string, RotateAnswer>;
+  /** Did the job's last session leave work (tests; default: the ledger, `leftOver`)? */
+  leftover?: () => boolean;
+  /** Was anything of the product released after this time (tests; default: the ledger)? */
+  released?: (sinceMs: number) => boolean;
+}
+
+/**
+ * Did the job's last session leave work for this run: an ask handed to the job's next run (`followup.ts` `toDigest`),
+ * or a session that failed? Only then a fix that already had a session gets its second one.
+ */
+function leftOver(s: Settings, job: string, now: number): boolean {
+  const ledger = Ledger.open(s.stateDir);
+  try {
+    const since = now - 7 * 86400_000;
+    if (openAsks(ledger, s.product, job, since, true).length) return true;
+    const last = ledger
+      .listRuns(since, 3000, s.product)
+      .find((r) => r.job === job && !r.run_id.includes(".") && r.sessions > 0);
+    return last?.status === "failed" || last?.status === "timeout";
+  } finally {
+    ledger.close();
+  }
+}
+
+function releasedSince(s: Settings, sinceMs: number): boolean {
+  const ledger = Ledger.open(s.stateDir);
+  try {
+    return ledger.releasedSince(s.product, sinceMs);
+  } finally {
+    ledger.close();
+  }
 }
 
 /** One answer of `KIT_SECURITY_ROTATE` (e.g. the host-security module's `rotate leaks`) per leaked hash. */
@@ -188,6 +225,13 @@ export async function securityPrecheck(
 ): Promise<PrecheckResult> {
   const now = deps.now ?? Date.now();
   const st = readState(s.stateDir, s.product);
+  // a merged fix that rides the next release: gone once anything was released, released by itself after 72 h
+  let pending = "";
+  if (st.riding) {
+    if ((deps.released ?? ((t: number) => releasedSince(s, t)))(st.riding.at)) delete st.riding;
+    else if (now - st.riding.at >= RIDE_MAX_MS)
+      pending = `KIT_RELEASE_PENDING: security fix ${st.riding.commit.slice(0, 12)} merged ${Math.floor((now - st.riding.at) / 3600_000)} h ago is not released`;
+  }
   const found: Finding[] = [];
   const notes: string[] = [];
   let urgentSent = 0;
@@ -399,7 +443,14 @@ export async function securityPrecheck(
       const minor = !!v.fixed && (v.score ?? 0) >= HIGH && minorLevel(v.version, v.fixed);
       const patch =
         v.fixed && (patchLevel(v.version, v.fixed) || minor)
-          ? { name: v.name, from: v.version, to: v.fixed, source, ...(minor ? { minor: true as const } : {}) }
+          ? {
+              name: v.name,
+              from: v.version,
+              to: v.fixed,
+              source,
+              ...(minor ? { minor: true as const } : {}),
+              ...((v.score ?? 0) >= HIGH ? { high: true as const } : {}),
+            }
           : undefined;
       found.push({
         kind: "vuln",
@@ -435,8 +486,13 @@ export async function securityPrecheck(
   st.seen = seen;
   const fresh = found.filter((f) => seen[f.fp] === now);
 
-  // agent only for patch-level and image fixes, at most FIX_ATTEMPTS sessions per fix in 7 days
-  const week = now - 7 * 86400_000;
+  // agent only for patch-level and image fixes, at most FIX_ATTEMPTS sessions per fix for as long as the scan shows
+  // it (a fix the agent could not make came back every week before; `kit-sla` owns what stays open).
+  // A session only for news: a fix no session was opened for yet. One that had its session gets the second only when
+  // that session left work (`leftOver`); a scan with nothing new opened a session every day it showed the same line.
+  const again =
+    Object.keys(st.attempts).length > 0 && (deps.leftover ?? (() => leftOver(s, env.KIT_JOB ?? "security", now)))();
+  const may = (tries: number, cap: number) => tries < cap && (tries === 0 || again);
   // minor upgrades: capped per fixed version in total, held MINOR_HOLD_MS after first seen, one package per run
   // (highest score first: a failure is attributable)
   // one unit per package + lockfile: every advisory of it fixed by its highest fixed version (cross-spawn with three
@@ -471,7 +527,7 @@ export async function securityPrecheck(
     .filter(
       ([g, fs]) =>
         now - (fixSeen[`${g}|${groupTo.get(g)}`] ?? now) >= MINOR_HOLD_MS &&
-        (st.attempts[minorKey(fs[0] as Finding)] ?? []).length < MINOR_ATTEMPTS,
+        may((st.attempts[minorKey(fs[0] as Finding)] ?? []).length, MINOR_ATTEMPTS),
     )
     .sort(([, a], [, b]) => Math.max(...b.map(minorScore)) - Math.max(...a.map(minorScore)));
   // the same package in other lockfiles or at other versions rides along (two exact pins of one library and a second
@@ -485,18 +541,21 @@ export async function securityPrecheck(
     ...found.filter(
       (f) =>
         ((f.image && !f.image.held) || f.acceptEnds || (f.patch && !f.patch.minor)) &&
-        (st.attempts[f.fp] ?? []).filter((t) => t > week).length < FIX_ATTEMPTS,
+        may((st.attempts[f.fp] ?? []).length, FIX_ATTEMPTS),
     ),
     ...minors,
   ];
   const attempts: Record<string, number[]> = {};
   for (const f of found.filter((x) => x.image || x.acceptEnds || (x.patch && !x.patch.minor)))
-    attempts[f.fp] = (st.attempts[f.fp] ?? []).filter((t) => t > week);
+    attempts[f.fp] = st.attempts[f.fp] ?? [];
   // minor counters outlive a scan that missed the package (90 days), so a flaky scan never resets the cap
   for (const [k, ts] of Object.entries(st.attempts))
     if (k.startsWith("minor|") && ts.some((t) => t > now - 90 * 86400_000)) attempts[k] = ts;
-  for (const f of fixes.filter((x) => !x.patch?.minor)) attempts[f.fp] = [...(attempts[f.fp] ?? []), now];
-  for (const [f] of picked) if (f) attempts[minorKey(f)] = [...(attempts[minorKey(f)] ?? []), now];
+  // a run that only releases a merged fix opens no session: its fixes keep their first session for the next run
+  if (!pending) {
+    for (const f of fixes.filter((x) => !x.patch?.minor)) attempts[f.fp] = [...(attempts[f.fp] ?? []), now];
+    for (const [f] of picked) if (f) attempts[minorKey(f)] = [...(attempts[minorKey(f)] ?? []), now];
+  }
   st.attempts = attempts;
   // a capped fix stays in the report without its fix mark, so the agent never works on it
   const eligible = new Set(fixes.map((f) => f.fp));
@@ -522,6 +581,10 @@ export async function securityPrecheck(
   }${rebuilds ? `, ${rebuilds} image rebuild(s)` : ""}${ending ? `, ${ending} ending acceptance(s)` : ""}${urgentSent ? `, ${urgentSent} LIVE secret(s) (urgent sent)` : ""}${
     urgentHost ? `, ${urgentHost} urgent host item(s) sent` : ""
   }${notes.length ? `; ${notes.join("; ").slice(0, 200)}` : ""}`;
+  if (pending) return { code: 0, line: `${summary}\n${pending}` };
+  const had = Object.entries(attempts).some(([, ts]) => ts.length > 0 && ts.length < FIX_ATTEMPTS);
+  if (!fixes.length && had && !again)
+    return { code: 1, line: `${summary}\nKIT_NOTHING_WHY: no new finding, and the last session left nothing over` };
   return { code: fixes.length ? 0 : 1, line: summary };
 }
 

@@ -333,6 +333,21 @@ export function readResult(dir: string): { summary: string; action: string } {
   }
 }
 
+/**
+ * A security session's word that every High/Critical package it fixed is development, build or test tooling only
+ * (result.json `devOnly: true`): no code that ships imports it and no released image installs it. Only an explicit
+ * `true` counts; without it the runner releases such a fix at once.
+ */
+export function readDevOnly(dir: string): boolean {
+  try {
+    return (
+      (JSON.parse(ownRead(join(dir, ".autopilot", "result.json")) ?? "") as Record<string, unknown>).devOnly === true
+    );
+  } catch {
+    return false;
+  }
+}
+
 /** The own idea a feature session started building (result.json `idea`, an issue-book id; `ideas.ts`), else null. */
 export function readIdea(dir: string): string | null {
   try {

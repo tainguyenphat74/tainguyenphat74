@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { userInfo } from "node:os";
+import { dirname, join, resolve, sep } from "node:path";
 import type { RunRecord } from "./types.ts";
 import { writeAtomic } from "./util.ts";
 
@@ -150,10 +151,26 @@ const OF_PRODUCT = "substr(id, 1, instr(id, ':') - 1) in (select run_id from run
 /** How long a ledger statement waits for another runner's lock before failing. */
 export const LEDGER_BUSY_MS = 30_000;
 
+/**
+ * Is `path` inside this machine's own runner state (the account's real home, whatever `HOME` says) while a test runs
+ * (`bun test` sets NODE_ENV=test, also for the commands a test starts)? A test that forgot its own state dir would
+ * write runs into the ledger the hub and the reports read.
+ */
+export function testOnMachineState(path: string, env: Record<string, string | undefined> = process.env): boolean {
+  if (env.NODE_ENV !== "test" || path === ":memory:") return false;
+  try {
+    return resolve(path).startsWith(`${resolve(userInfo().homedir, ".local", "state", "kit-autopilot")}${sep}`);
+  } catch {
+    return false; // an account without a passwd entry (a sandbox user) has no machine state
+  }
+}
+
 export class Ledger {
   readonly db: Database;
 
   constructor(readonly path: string) {
+    if (testOnMachineState(path))
+      throw new Error(`autopilot: a test must not open the machine's ledger (${path}): give it its own state dir`);
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
     this.db = new Database(path);
     // busy_timeout FIRST: `journal_mode = wal` and the schema need a lock, and without a busy handler SQLite fails at
@@ -504,6 +521,23 @@ export class Ledger {
         ? newest("")
         : (newest(" and target = ?", target.trim().slice(0, 2000)) ?? newest(" and target = ''"));
     return row && /^[0-9a-f]{7,40}$/.test(row.c) ? row.c : null;
+  }
+
+  /** Did anything of the product get released after `sinceMs` (a run that ended `released`, or a closed journal row)? */
+  releasedSince(product: string, sinceMs: number): boolean {
+    return !!(
+      this.db
+        .query(
+          "select 1 from runs where product = ? and status = 'ok' and outcome = 'released' and started_at > ? limit 1",
+        )
+        .get(product, sinceMs) ??
+      this.db
+        .query(
+          `select 1 from releases where product = ? and state = 'closed' and outcome = 'released'
+           and coalesce(closed_at, opened_at) > ? limit 1`,
+        )
+        .get(product, sinceMs)
+    );
   }
 
   /** A runner run's verified release, as a closed journal row (so the next release knows what is live). */

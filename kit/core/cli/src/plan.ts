@@ -96,6 +96,21 @@ function planFiles(root: string, manifest: Manifest, kit: Kit, modules: string[]
   return files;
 }
 
+// Published notes with missing module scopes. Correct them for commit-based patch editions without changing
+// historical note files or changing which approvals the default updater asks for.
+const PATCH_HOST_NOTES = new Map([
+  ["0.2.0-buildq-undersized-owner", "buildq-server"],
+  ["0.2.0-watch-monitors-host-downtime", "watch-server"],
+]);
+
+function patchNoteScope(change: Change): Change {
+  const service = PATCH_HOST_NOTES.get(change.id);
+  return {
+    ...change,
+    modules: service && change.modules.length === 0 ? [service] : change.modules.map((id) => id.replace(/^core\//, "")),
+  };
+}
+
 function classify(
   change: Change,
   manifest: Manifest,
@@ -243,9 +258,7 @@ export function buildPlan(root: string, manifest: Manifest, kit: Kit, replacedPl
   const changes = releases.flatMap((release) =>
     ((release === baseline ? baselineNotes : undefined) ?? readReleaseNotes(kit.root, release))
       .filter((change) => !done.has(change.id) && !(release === baseline && known?.has(change.id)))
-      .map((change) =>
-        kit.patchNotesByCommit ? { ...change, modules: change.modules.map((id) => id.replace(/^core\//, "")) } : change,
-      )
+      .map((change) => (kit.patchNotesByCommit ? patchNoteScope(change) : change))
       .map((change) => ({
         ...change,
         release,

@@ -25,6 +25,7 @@ import {
   renameSync,
   rmSync,
   type Stats,
+  writeFileSync,
   writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -525,8 +526,17 @@ async function forkOf(
   return { fork, depth: Math.max(await count(`${fork}..${head}`), await count(`${fork}..${base}`)) + 50 };
 }
 
-/** Runner code a rebase phase runs inside the box (this module's `src`, never the tree's). */
-const REBASE_FILES = ["git.ts", "issues.ts", "util.ts", "types.ts", "sandbox/rebase.ts"];
+/**
+ * The runner's own rebase (`rebase.ts`, never the tree's) as one file with everything it imports: a list of files to
+ * copy went stale when `git.ts` got new imports, and every boxed rebase then died and was read as a conflict.
+ */
+export async function bundleRebase(file: string): Promise<void> {
+  const built = await Bun.build({ entrypoints: [join(import.meta.dir, "rebase.ts")], target: "bun" });
+  const [code] = built.outputs;
+  if (!built.success || !code) throw new SandboxUnavailable(`rebase.ts does not bundle: ${built.logs.join("; ")}`);
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  writeFileSync(file, await code.text());
+}
 
 /** The box of a contained run (real units; tests use `ContainedFactory` stand-ins). */
 export function makeContained(c: BoxConfig, o: ContainedOptions): ContainedBox {
@@ -579,7 +589,8 @@ export function makeContained(c: BoxConfig, o: ContainedOptions): ContainedBox {
       let depth = 0;
       const repo = join(b.state, "repo");
       try {
-        furnish(c, b, p.kind === "rebase" ? REBASE_FILES : []);
+        furnish(c, b);
+        if (p.kind === "rebase") await bundleRebase(join(b.state, "lib", "rebase.js"));
         ({ fork, depth } = await forkOf(o.exec, o.repoDir, p.head, p.base));
         await cloneAt(o.exec, o.repoDir, repo, {
           head: p.head,
@@ -635,7 +646,7 @@ export function makeContained(c: BoxConfig, o: ContainedOptions): ContainedBox {
         ...(egress ? [`${EGRESS_PORT}=${BOX_EGRESS_SOCK}`] : []),
         ...(svc ? [`${SERVICE_PORT}=${BOX_SERVICE_SOCK}`] : []),
         "--",
-        p.kind === "rebase" ? `bun ${BOX_LIB}/src/sandbox/rebase.ts ${o.baseBranch}` : p.command,
+        p.kind === "rebase" ? `bun ${BOX_LIB}/rebase.js ${o.baseBranch}` : p.command,
       ];
       gone = false;
       const t0 = Date.now();
