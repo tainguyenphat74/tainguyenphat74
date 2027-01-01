@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } f
 import { join } from "node:path";
 import { fileHash, matchesAny, sha256 } from "./files.ts";
 import { gitEnv } from "./git-env.ts";
-import { isKitFile, kitKeyFiles, sharedKeyParts } from "./kit-reach.ts";
+import { isKitFile, kitKeyFiles, PIN_LINK_PATH, sharedKeyParts } from "./kit-reach.ts";
 
 export interface KeyedStep {
   run: string;
@@ -41,7 +41,8 @@ export const PRODUCT_GLOBAL_INPUTS = GLOBAL_INPUTS.filter(
 
 /**
  * Files that decide whether a step with `inputs` must run again: its inputs, the product globals and the Kit files
- * (plus the pin, for pinned code) of the modules it reaches. A step without `inputs` depends on the whole tree.
+ * it reaches, in the tree and in the pinned revision (`.kit/pin/<path>`, by content), plus the pin itself where the
+ * pinned files it reads are not known. A step without `inputs` depends on the whole tree.
  */
 export function stepFiles(root: string, step: KeyedStep, files: string[]): string[] {
   if (!step.inputs?.length) return files;
@@ -57,13 +58,18 @@ export function touches(root: string, step: KeyedStep, files: string[], changed:
   if (changed.some((f) => matchesAny(f, step.inputs ?? []) || (!isKitFile(f) && matchesAny(f, PRODUCT_GLOBAL_INPUTS))))
     return true;
   const kit = changed.filter((f) => isKitFile(f) && !matchesAny(f, ["kit/core/docs/**", "kit/core/**/*.md"]));
-  if (!kit.length) return false;
+  // the pin moved: what changed in the pinned revision is not in the diff, so every step that reads a file of it
+  // counts as touched (its pass key then tells whether those files changed)
+  const moved = changed.includes(PIN_LINK_PATH);
+  if (!kit.length && !moved) return false;
   // a deleted Kit file is not in the tree any more and the reach of the tree after the change cannot tell who read
   // it (the import that named it may now resolve to nothing): every step with inputs counts as touched
   const present = new Set(files);
   if (kit.some((f) => f.startsWith("kit/core/") && !present.has(f))) return true;
-  const own = new Set(kitKeyFiles(root, step, files));
-  return kit.some((f) => own.has(f));
+  const own = kitKeyFiles(root, step, files);
+  if (moved && own.some((f) => f.startsWith(`${PIN_LINK_PATH}/`))) return true;
+  const keyed = new Set(own);
+  return kit.some((f) => keyed.has(f));
 }
 
 /** Share passes across linked worktrees on this host, not across separate clones or runner users. */

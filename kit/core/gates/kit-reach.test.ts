@@ -1,11 +1,11 @@
 // Per-module pass keys: which Kit files a gate step reaches (kit-reach.ts) and what re-keys it.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { selectedSteps } from "../cli/src/commands/gate.ts";
 import { sharedPassKey, stepKey, touches } from "./src/cache.ts";
-import { kitKeyFiles, kitReach } from "./src/kit-reach.ts";
+import { kitKeyFiles, kitReach, sharedKeyParts } from "./src/kit-reach.ts";
 
 let root: string;
 let n = 0;
@@ -297,5 +297,191 @@ describe("kit reach", () => {
     const keys = (inputs: string[], run: string, cwd = ".") => kitKeyFiles(root, { run, cwd, inputs }, f);
     expect(keys(["apps/w5/**"], "sh apps/w5/build.sh")).toContain("kit/core/cashbook/src/other.ts");
     expect(keys(["apps/w6/**"], "tsc -p .", "apps/w6")).toContain("kit/core/cashbook/src/other.ts");
+  });
+});
+
+// Thin vendoring: files of the pinned revision key a step by content; the pin itself only where they are not known.
+describe("kit reach into the pinned revision", () => {
+  let tmp: string;
+  let product: string;
+  let size = 0;
+  const write = (base: string, path: string, text: string) => {
+    mkdirSync(dirname(join(base, path)), { recursive: true });
+    writeFileSync(join(base, path), `${text}\n${" ".repeat(size++)}\n`);
+  };
+  // two installed revisions: B differs from A in the runner only, C also in the iOS SDK and the watch contract's import
+  const revision = (name: string, over: Record<string, string> = {}) => {
+    const dir = join(tmp, "releases", name);
+    const base: Record<string, string> = {
+      "core/mobile/ios/KitMobile/Package.swift": "// swift-tools-version:5.9",
+      "core/mobile/ios/KitMobile/Sources/Kit.swift": "struct Kit {}",
+      "core/mobile/ios/README.md": "docs",
+      "core/mobile/android/kitmobile/build.gradle.kts": "plugins {}",
+      "core/watch/js/contract.test.ts":
+        'import { test } from "bun:test";\nimport "./src/index.ts";\ntest("x", () => {});',
+      "core/watch/js/src/index.ts": 'import "../../../config/src/env.ts";\nexport const w = 1;',
+      "core/watch/js/src/cli.ts": "export const cli = 1;",
+      "core/config/src/env.ts": "export const env = 1;",
+      "core/config/bin/contract.ts": "export {};",
+      "host/cli/src/main.ts": 'import "./gate.ts";',
+      "host/cli/src/gate.ts": "export const gate = 1;",
+      "host/autopilot/src/main.ts": "export const runner = 1;",
+      "host/rollout/src/roots.ts": 'export const kit = join(root, "kit", "core");',
+      "packages/@kit/watch/package.json": JSON.stringify({
+        name: "@kit/watch",
+        exports: { ".": "./core/watch/js/src/index.ts" },
+      }),
+      "packages/@kit/watch/core/watch/js/src/index.ts": "export const w = 1;",
+      "notes/0.2.0-x.json": "{}",
+    };
+    // byte-identical where a revision does not differ (no padding)
+    for (const [f, t] of Object.entries({ ...base, ...over })) {
+      mkdirSync(dirname(join(dir, f)), { recursive: true });
+      writeFileSync(join(dir, f), `${t}\n`);
+    }
+    return dir;
+  };
+  let revA: string;
+  let revB: string;
+  let revC: string;
+  const point = (rev: string, commit: string) => {
+    mkdirSync(join(product, ".kit"), { recursive: true });
+    rmSync(join(product, ".kit/pin"), { force: true });
+    symlinkSync(rev, join(product, ".kit/pin"));
+    write(
+      product,
+      ".kit/manifest.json",
+      JSON.stringify({
+        kit: { commit, vendor: "sdk", fromPin: ["watch/js", "mobile/ios"] },
+        modules: { "watch/js": {}, "mobile/ios": {} },
+      }),
+    );
+  };
+  const own: Record<string, string> = {
+    "package.json": JSON.stringify({ scripts: { kit: "bun kit/core/config/bin/kit.ts kit/core/cli/src/main.ts" } }),
+    "kit/core/config/bin/kit.ts": "export function forward() {}",
+    "kit/core/config/bin/contract.ts": "export {};",
+    "kit/core/cli/src/main.ts": '// Kit thin vendoring (kit.vendor "sdk"): runs this file.\nforward();',
+    "kit/core/rollout/src/roots.ts": '// Kit thin vendoring (kit.vendor "sdk"): runs this file.\nforward();',
+    "kit/core/gates/src/pin.ts": 'export const link = ".kit/pin";',
+    "apps/ios/project.yml": "packages:\n  KitMobile:\n    path: ../../.kit/pin/core/mobile/ios/KitMobile\n",
+    "apps/ios/App.swift": "struct App {}",
+    "ops/pin-swift.sh": '#!/bin/sh\nPIN=$(readlink .kit/pin)\ncp -R "$PIN/core/mobile/ios/KitMobile" build/\n',
+    "ops/upload.sh": '#!/bin/sh\nbun "$ROOT/.kit/pin/core/watch/js/src/cli.ts" upload\n',
+    "ops/gone.sh": "#!/bin/sh\ncat .kit/pin/core/nothing/here.txt\n",
+    "ops/types.ts": 'import "../kit/core/gates/src/pin.ts";',
+    "web/package.json": JSON.stringify({ dependencies: { "@kit/watch": "file:../.kit/pin/packages/@kit/watch" } }),
+    "web/src/a.ts": 'import { w } from "@kit/watch";\nexport const a = w;',
+    "web/src/b.ts": "export const b = 1;",
+    "ops/plan.sh": "#!/bin/sh\nbun kit/core/config/bin/kit.ts kit/core/cli/src/main.ts release plan\n",
+    "ops/any.sh": '#!/bin/sh\nbun kit/core/config/bin/kit.ts "$1"\n',
+    "ops/roots.sh": "#!/bin/sh\nbun kit/core/rollout/src/roots.ts\n",
+    "ops/hint.sh": '#!/bin/sh\necho "Kit is not installed here (kit-release peers): kit-release install --repo ."\n',
+    "ops/exec.sh": '#!/bin/sh\nkit-release exec --repo . --kit-path "$1"\n',
+  };
+  const files = () => [...Object.keys(own), ".kit/manifest.json", ".kit/pin"].sort();
+  const step = (inputs: string[], run = "true", cwd = ".") => ({ run, cwd, inputs });
+  const key = (s: ReturnType<typeof step>) => stepKey(product, s, files());
+  const reach = (s: ReturnType<typeof step>) => kitReach(product, s, files());
+
+  beforeAll(() => {
+    tmp = mkdtempSync(join(tmpdir(), "kit-reach-pin-"));
+    product = join(tmp, "product");
+    for (const [f, t] of Object.entries(own)) write(product, f, t);
+    revA = revision("a");
+    revB = revision("b", { "host/autopilot/src/main.ts": "export const runner = 2;", "notes/0.2.0-y.json": "{}" });
+    revC = revision("c", {
+      "core/mobile/ios/KitMobile/Sources/Kit.swift": "struct Kit { let v = 2 }",
+      "core/config/src/env.ts": "export const env = 2;",
+      "host/cli/src/gate.ts": "export const gate = 2;",
+    });
+    point(revA, "a".repeat(40));
+  });
+  afterAll(() => rmSync(tmp, { recursive: true, force: true }));
+
+  const ios = step(["apps/ios/**", ".kit/pin/core/mobile/ios/**"], "xcodebuild test", "apps/ios");
+  const iosBare = step(["apps/ios/**", ".kit/pin"], "xcodebuild test", "apps/ios");
+  const byPath = step(["apps/ios/**"], "xcodebuild test", "apps/ios");
+  const contract = step(
+    ["kit/core/watch/js/**"],
+    "bun kit/core/config/bin/kit.ts kit/core/config/bin/contract.ts kit/core/watch/js/contract.test.ts",
+  );
+  const web = step(["web/**"], "bun test", "web");
+  const plan = step(["ops/plan.sh"], "sh ops/plan.sh");
+
+  test("inputs and paths below the link reach those files of the revision; the bare link is the pin", () => {
+    const r = reach(ios);
+    expect(r.pin).toBe(false);
+    expect(kitKeyFiles(product, ios, files())).toEqual([
+      ".kit/pin/core/mobile/ios/KitMobile/Package.swift",
+      ".kit/pin/core/mobile/ios/KitMobile/Sources/Kit.swift",
+    ]);
+    // a path a project file names, a script's literal path
+    expect(reach(byPath).pin).toBe(false);
+    expect(kitKeyFiles(product, byPath, files())).toContain(".kit/pin/core/mobile/ios/KitMobile/Sources/Kit.swift");
+    expect(kitKeyFiles(product, step(["ops/upload.sh"]), files())).toEqual([".kit/pin/core/watch/js/src/cli.ts"]);
+    // the link itself, a path the revision does not hold, an input that matches nothing there
+    expect(reach(iosBare).pin).toBe(true);
+    expect(kitKeyFiles(product, iosBare, files())).toContain(".kit/manifest.json");
+    expect(reach(step(["ops/gone.sh"])).pin).toBe(true);
+    expect(reach(step(["apps/ios/**", ".kit/pin/core/mobile/tvos/**"])).pin).toBe(true);
+  });
+
+  test("the bare link in a step's own file: the pin, unless its inputs say what it reads of the revision", () => {
+    expect(reach(step(["ops/pin-swift.sh"])).pin).toBe(true);
+    const declared = step(["ops/pin-swift.sh", ".kit/pin/core/mobile/ios/**"]);
+    expect(reach(declared).pin).toBe(false);
+    // a Kit file that names the link is not the product's statement: still the pin
+    expect(reach(step(["ops/types.ts", ".kit/pin/core/mobile/ios/**"])).pin).toBe(true);
+    // the host tool runs a pinned file only through `exec`; naming its install commands runs nothing
+    expect(reach(step(["ops/hint.sh"])).pin).toBe(false);
+    expect(reach(step(["ops/exec.sh"])).pin).toBe(true);
+    // the launcher without the file written out: what it runs is not known
+    expect(reach(step(["ops/any.sh", ".kit/pin/core/mobile/ios/**"])).pin).toBe(true);
+  });
+
+  test("a package from the revision, a contract test the tree lacks and a stub reach the pinned files they run", () => {
+    expect(reach(web).pin).toBe(false);
+    expect(kitKeyFiles(product, web, files())).toEqual([
+      ".kit/pin/packages/@kit/watch/core/watch/js/src/index.ts",
+      ".kit/pin/packages/@kit/watch/package.json",
+    ]);
+    expect(reach(contract).pin).toBe(false);
+    const keyed = kitKeyFiles(product, contract, files());
+    expect(keyed).toContain(".kit/pin/core/watch/js/contract.test.ts");
+    expect(keyed).toContain(".kit/pin/core/config/src/env.ts"); // through src/index.ts
+    expect(keyed).toContain(".kit/pin/core/config/bin/contract.ts"); // the launcher runs the revision's runner
+    expect(
+      sharedKeyParts(product, { ...contract, run: "bun test kit/core/watch/js/contract.test.ts" }, files()),
+    ).toBeNull();
+    expect(reach(plan).pin).toBe(false);
+    expect(kitKeyFiles(product, plan, files())).toEqual(
+      expect.arrayContaining([".kit/pin/host/cli/src/main.ts", ".kit/pin/host/cli/src/gate.ts"]),
+    );
+    // a pinned file that builds Kit paths from a root: which files it reads is not known
+    expect(reach(step(["ops/roots.sh"], "sh ops/roots.sh")).pin).toBe(true);
+  });
+
+  test("a pin move re-keys a step only when a pinned file it reads changed; a moved pin selects every such step", () => {
+    const steps = { ios, byPath, contract, web, plan, iosBare };
+    const keys = () => Object.fromEntries(Object.entries(steps).map(([id, s]) => [id, key(s)]));
+    const a = keys();
+    point(revB, "b".repeat(40)); // only the runner and a note changed
+    const b = keys();
+    for (const id of ["ios", "byPath", "contract", "web", "plan"]) expect([id, b[id]]).toEqual([id, a[id]]);
+    expect(b.iosBare).not.toBe(a.iosBare);
+    point(revC, "c".repeat(40)); // iOS SDK, the config file the watch contract imports, the CLI's gate
+    const c = keys();
+    for (const id of ["ios", "byPath", "contract", "plan"]) expect([id, c[id]]).not.toEqual([id, b[id]]);
+    expect(c.web).toBe(b.web);
+    // the diff of a pin move holds the link and the manifest only
+    const moved = [".kit/manifest.json", ".kit/pin"];
+    expect(touches(product, ios, files(), moved)).toBe(true);
+    expect(touches(product, web, files(), moved)).toBe(true);
+    expect(touches(product, step(["web/src/b.ts"]), files(), moved)).toBe(false);
+    // a machine without the revision: every read through the link keys the step by the pin
+    rmSync(join(product, ".kit/pin"), { force: true });
+    symlinkSync(join(tmp, "releases", "not-installed"), join(product, ".kit/pin"));
+    for (const s of [ios, byPath, contract, web, plan]) expect(reach(s).pin).toBe(true);
   });
 });

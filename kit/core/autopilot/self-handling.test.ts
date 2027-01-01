@@ -15,6 +15,7 @@ import {
   rerunProves,
   settle,
   taskLines,
+  toDigest,
 } from "./src/followup.ts";
 import { Ledger } from "./src/ledger.ts";
 import { closeDecision, openAsk, openAsks, runResult } from "./src/outbox.ts";
@@ -647,4 +648,37 @@ test("growth decides and logs; no job silently undoes a logged decision; a 0 or 
   ])
     expect(growth).toContain(rule);
   expect(growth).not.toContain("propose a lower cadence");
+});
+
+test("a security run's leftover is the input of the job's next run, not only a digest line", () => {
+  // two products' fixes waited on "the next run" for days: the follow-up job filed each as a digest line and the
+  // next security run never saw what the last one had found
+  const s = settings();
+  const ledger = Ledger.open(s.stateDir);
+  try {
+    const action = "minimatch 11.0.19 -> 11.0.25 needs brace-expansion ^5.1.6: move the override in apps/web";
+    const left = rec({ job: "security", kind: "security", action, handoff: "followup" });
+    const idea = rec({ job: "growth", kind: "growth", action: "try a comparison page", handoff: "followup" });
+    ledger.upsertRun(left);
+    ledger.upsertRun(idea);
+    const { tasks, digest } = openTasks(ledger, s);
+    expect(tasks).toEqual([]);
+    const rows = digest.map((t) => toDigest(ledger, s, t, idea.started_at + 100));
+    const row = rows.find((r) => r.job === "security");
+    expect([row?.status, row?.outcome, row?.handoff, row?.action]).toEqual(["ok", "handed_off", "next_run", action]);
+    expect(openAsks(ledger, "demo", "security", 0, true).map((r) => r.action)).toEqual([action]);
+    const job = { ...s.jobs.find((j) => j.id === "bugfix")!, id: "security", kind: "security" as const };
+    const asks = openAsks(ledger, "demo", "security", 0, true).map((r) => ({ runId: r.run_id, action: r.action }));
+    expect(buildPrompt(s, job, { runId: "R9", briefing: "", deadline: Date.now(), asks })).toContain(
+      `open ask from run ${left.run_id}.unsettled: ${action}`,
+    );
+    // any other job's proposal stays a digest line
+    expect(rows.find((r) => r.job === "growth")?.outcome).toBe("to_digest");
+    expect(openAsks(ledger, "demo", "growth", 0, true)).toEqual([]);
+    // the next security session had it in its prompt: settled
+    ledger.upsertRun(rec({ job: "security", kind: "security", outcome: "merged", started_at: idea.started_at + 5000 }));
+    expect(openAsks(ledger, "demo", "security", 0, true)).toEqual([]);
+  } finally {
+    ledger.close();
+  }
 });

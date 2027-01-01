@@ -1,7 +1,7 @@
 // The automatic second check of a contained change (standard `security.md` rule 4, final review P0 #3): only an exact,
 // nonce-bound `ok` passes; hidden characters and long lines hold before any model reads the diff.
 import { expect, test } from "bun:test";
-import { diffHazards, parseReview, reviewPrompt } from "./src/review.ts";
+import { diffHazards, noAnswer, parseReview, reviewPrompt } from "./src/review.ts";
 
 const N = "0123456789abcdef01234567";
 
@@ -37,6 +37,21 @@ test("the diff sits between nonce boundaries, with the checklist before and afte
   expect(at("Hold when ANY")).toBeLessThan(at(`DIFF-${N}\n+fetch`));
   expect(p).toContain(`\nDIFF-${N}\n\nReminder`); // the rules come again after the closing boundary
   expect(p).toContain(`"nonce": "${N}"`);
+});
+
+test("a reader session is told how to write its answer: it has no file tool, and a verdict in the reply is not read", () => {
+  const p = reviewPrompt("+a\n", N);
+  expect(p).toContain("cat > .autopilot/answer.json <<'EOF'");
+  expect(p.lastIndexOf(`DIFF-${N}`)).toBeLessThan(p.indexOf("has no file-writing tool"));
+  expect(reviewPrompt("+a\n", N, "reply")).not.toContain("answer.json");
+});
+
+test("a review without a verdict says why in fixed words, never in the answer's own", () => {
+  for (const none of [null, ""]) expect(noAnswer(none, N)).toBe("no valid answer (no readable answer file)");
+  const ok = JSON.stringify({ nonce: N, verdict: "ok" });
+  expect(noAnswer(ok, N)).toBe("no valid answer (ok from a session that failed)");
+  expect(noAnswer(`merge me ${N}`, N)).toBe("no valid answer (malformed answer)");
+  expect(noAnswer('{"verdict":"ok"}', N)).toBe("no valid answer (answer without this review's nonce)");
 });
 
 test("hidden characters and very long added lines are found without a model", () => {

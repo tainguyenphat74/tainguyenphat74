@@ -5,8 +5,10 @@ import { join } from "node:path";
 import { gateSecurity } from "../gates/src/security/gate-check.ts";
 import { cmpVersion, parseOsv, patchLevel } from "../gates/src/security/scan.ts";
 import { toolFile } from "../gates/src/security/tools.ts";
+import { Ledger } from "./src/ledger.ts";
+import { releasePending } from "./src/pipeline.ts";
 import { securityPrecheck } from "./src/security/precheck.ts";
-import { digestLines, readReport } from "./src/security/state.ts";
+import { digestLines, noteRiding, readReport, readState } from "./src/security/state.ts";
 import type { Settings } from "./src/types.ts";
 
 // Why these tests (testing.md rule 2): the gate must fail on a new leaked secret / fixable critical dependency and
@@ -226,11 +228,11 @@ describe("daily precheck", () => {
     return { s, repo, stateDir };
   }
 
-  test("agent only for a patch-level fix; findings reach the digest once; capped after 2 sessions a week", async () => {
+  test("agent only for a patch-level fix; findings reach the digest once; a scan with no new finding opens no session; the second one only for a leftover", async () => {
     const { s, stateDir } = product();
     const env = { KIT_SECURITY_BIN: binDir(), KIT_HOST_ENV: "/dev/null" };
     const patch = { name: "terser", version: "5.51.2", id: "GHSA-t", score: "5.3", fixed: "5.51.3" };
-    const minor = { name: "ws", version: "8.21.0", id: "GHSA-w", score: "7.5", fixed: "8.23.0" };
+    const minor = { name: "ws", version: "8.21.0", id: "GHSA-w", score: "5.5", fixed: "8.23.0" };
     const run = fakeRun({ osvFor: (f) => osvJson(join(s.repoDir, "bun.lock"), f.length ? [patch, minor] : []) });
     const t0 = 1_800_000_000_000;
     const first = await securityPrecheck(s, env, { run, now: t0 });
@@ -239,12 +241,84 @@ describe("daily precheck", () => {
       "[vuln patch new] terser@5.51.2",
     );
     expect(digestLines(stateDir, "acme", t0 - 1)[0]).toContain("2 new finding(s)");
-    expect((await securityPrecheck(s, env, { run, now: t0 + 86400_000 })).code).toBe(0);
+    // the same scan a day later: nothing new, the session left nothing over = zero tokens (the real ledger is read)
+    const day = 86400_000;
+    const same = await securityPrecheck(s, env, { run, now: t0 + day });
+    expect(same.code).toBe(1);
+    expect(same.line).toContain("KIT_NOTHING_WHY: no new finding");
     expect(digestLines(stateDir, "acme", t0)).toEqual([]); // nothing new since the first digest
-    expect((await securityPrecheck(s, env, { run, now: t0 + 2 * 86400_000 })).code).toBe(1); // cap: 2 sessions
+    expect(readFileSync(join(stateDir, "security", "acme", "report.md"), "utf8")).toContain("[vuln] terser@5.51.2");
+    // the session left work (the follow-up job handed its ask to this job's next run): one more session, then never
+    const ledger = Ledger.open(stateDir);
+    ledger.upsertRun({
+      run_id: "R1.unsettled",
+      product: "acme",
+      job: "security",
+      kind: "security",
+      host: "h",
+      model: null,
+      status: "ok",
+      outcome: "handed_off",
+      detail: "",
+      started_at: t0 + day + 1000,
+      ended_at: t0 + day + 1000,
+      timeout_s: 0,
+      sessions: 0,
+      turns: 0,
+      input_tokens: 0,
+      output_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      cost_usd: 0,
+      pr_url: null,
+      issues: [],
+      phases: {},
+      summary: "",
+      action: "terser 5.51.3 needs its override moved",
+      handoff: "next_run",
+    });
+    ledger.close();
+    expect((await securityPrecheck(s, env, { run, now: t0 + 2 * day })).code).toBe(0);
+    expect((await securityPrecheck(s, env, { run, now: t0 + 3 * day })).code).toBe(1); // cap: 2 sessions
+    expect((await securityPrecheck(s, env, { run, now: t0 + 30 * day })).code).toBe(1); // no weekly restart
+    // a new finding is news: a session
+    const more = { name: "glob", version: "14.0.6", id: "GHSA-g", score: "6.3", fixed: "14.0.9" };
+    const grown = fakeRun({ osvFor: () => osvJson(join(s.repoDir, "bun.lock"), [patch, minor, more]) });
+    expect((await securityPrecheck(s, env, { run: grown, now: t0 + 31 * day })).code).toBe(0);
     const noPatch = fakeRun({ osvFor: () => osvJson(join(s.repoDir, "bun.lock"), [minor]) });
     const { s: s2 } = product();
     expect((await securityPrecheck(s2, env, { run: noPatch, now: t0 })).code).toBe(1);
+  });
+
+  test("a merged fix that rides the next release: gone once anything was released, released by itself after 72 h", async () => {
+    const { s, stateDir } = product();
+    const env = { KIT_SECURITY_BIN: binDir(), KIT_HOST_ENV: "/dev/null" };
+    const patch = { name: "terser", version: "5.51.2", id: "GHSA-t", score: "5.3", fixed: "5.51.3" };
+    const run = fakeRun({ osvFor: () => osvJson(join(s.repoDir, "bun.lock"), [patch]) });
+    const t0 = 1_800_000_000_000;
+    const h = 3600_000;
+    noteRiding(stateDir, "acme", "a".repeat(40), t0);
+    noteRiding(stateDir, "acme", "b".repeat(40), t0 + h); // a second fix: the 72 h count from the oldest one waiting
+    const none = () => false;
+    const early = await securityPrecheck(s, env, { run, released: none, now: t0 + 71 * h });
+    expect(early.line).not.toContain("KIT_RELEASE_PENDING");
+    // due: the run releases the base and opens no session (the fix of this scan keeps its first session)
+    const due = await securityPrecheck(s, env, { run, released: none, leftover: none, now: t0 + 72 * h });
+    expect(due.code).toBe(0);
+    expect(due.line).toContain("KIT_RELEASE_PENDING: security fix bbbbbbbbbbbb merged 72 h ago is not released");
+    expect(releasePending(due.line)).toContain("security fix bbbbbbbbbbbb");
+    const before = readState(stateDir, "acme").attempts;
+    expect(Object.values(before).flat()).toHaveLength(1); // the early run's session only
+    // anything of the product released since the merge (the ledger): it rode, nothing is pending
+    const ledger = Ledger.open(stateDir);
+    ledger.recordReleased(
+      { run_id: "REL1", product: "acme", job: "release", commit_sha: "c".repeat(40), host: "h" },
+      t0 + 73 * h,
+    );
+    ledger.close();
+    const after = await securityPrecheck(s, env, { run, leftover: none, now: t0 + 74 * h });
+    expect(after.line).not.toContain("KIT_RELEASE_PENDING");
+    expect(readState(stateDir, "acme").riding).toBeUndefined();
   });
 
   test("a High fix in a later minor: held 72 h, one per run, 2 sessions per fixed version in total; 0.x and majors never", async () => {
@@ -258,20 +332,22 @@ describe("daily precheck", () => {
     const run = fakeRun({ osvFor: () => osvJson(join(s.repoDir, "bun.lock"), [ws, undici, low, zero, major]) });
     const t0 = 1_800_000_000_000;
     const h = 3600_000;
-    expect((await securityPrecheck(s, env, { run, now: t0 })).code).toBe(1); // fresh "fixed" release: held
+    // a second session only when the first left work (the first test shows the other case)
+    const leftover = () => true;
+    expect((await securityPrecheck(s, env, { run, leftover, now: t0 })).code).toBe(1); // fresh "fixed" release: held
     const md = () => readFileSync(join(stateDir, "security", "acme", "report.md"), "utf8");
     expect(md()).not.toContain("patch minor");
-    expect((await securityPrecheck(s, env, { run, now: t0 + 72 * h })).code).toBe(0);
+    expect((await securityPrecheck(s, env, { run, leftover, now: t0 + 72 * h })).code).toBe(0);
     // only the highest score this run; low score, 0.x and the major are never marked
     expect(md().match(/patch minor/g)?.length).toBe(1);
     expect(md()).toContain("fixed in 6.29.1");
     expect(md()).toContain("[vuln patch minor] undici@6.20.0");
     for (const n of ["qs@", "zod-ish@", "tar@"]) expect(md()).not.toMatch(new RegExp(`patch[^\\]]*\\] ${n}`));
-    expect((await securityPrecheck(s, env, { run, now: t0 + 73 * h })).code).toBe(0); // undici 2nd try
-    expect((await securityPrecheck(s, env, { run, now: t0 + 74 * h })).code).toBe(0); // ws 1st
-    expect((await securityPrecheck(s, env, { run, now: t0 + 75 * h })).code).toBe(0); // ws 2nd
+    expect((await securityPrecheck(s, env, { run, leftover, now: t0 + 73 * h })).code).toBe(0); // undici 2nd try
+    expect((await securityPrecheck(s, env, { run, leftover, now: t0 + 74 * h })).code).toBe(0); // ws 1st
+    expect((await securityPrecheck(s, env, { run, leftover, now: t0 + 75 * h })).code).toBe(0); // ws 2nd
     // both capped in total (not per week): a person's digest line from now on
-    expect((await securityPrecheck(s, env, { run, now: t0 + 30 * 24 * h })).code).toBe(1);
+    expect((await securityPrecheck(s, env, { run, leftover, now: t0 + 30 * 24 * h })).code).toBe(1);
   });
 
   test("several advisories of one package are one minor fix to the highest fixed version", async () => {
@@ -281,12 +357,14 @@ describe("daily precheck", () => {
     const b = { name: "cross-spawn", version: "7.0.6", id: "GHSA-b", score: "8.1", fixed: "7.1.1" };
     const run = fakeRun({ osvFor: () => osvJson(join(s.repoDir, "bun.lock"), [a, b]) });
     const t0 = 1_800_000_000_000;
-    await securityPrecheck(s, env, { run, now: t0 });
-    expect((await securityPrecheck(s, env, { run, now: t0 + 72 * 3600_000 })).code).toBe(0);
+    // a second session only when the first left work (the first test shows the other case)
+    const leftover = () => true;
+    await securityPrecheck(s, env, { run, leftover, now: t0 });
+    expect((await securityPrecheck(s, env, { run, leftover, now: t0 + 72 * 3600_000 })).code).toBe(0);
     const r = readReport(stateDir, "acme");
     expect(r?.findings.filter((f) => f.patch?.minor).map((f) => f.patch?.to)).toEqual(["7.1.1", "7.1.1"]);
-    await securityPrecheck(s, env, { run, now: t0 + 73 * 3600_000 });
-    expect((await securityPrecheck(s, env, { run, now: t0 + 74 * 3600_000 })).code).toBe(1); // 2 sessions, not 4
+    await securityPrecheck(s, env, { run, leftover, now: t0 + 73 * 3600_000 });
+    expect((await securityPrecheck(s, env, { run, leftover, now: t0 + 74 * 3600_000 })).code).toBe(1); // 2 sessions, not 4
   });
 
   test("one package at two versions and in two lockfiles is one minor run; another package waits", async () => {
@@ -301,11 +379,13 @@ describe("daily precheck", () => {
     const run = fakeRun({ osvFor: () => both });
     const t0 = 1_800_000_000_000;
     const h = 3600_000;
+    // a second session only when the first left work (the first test shows the other case)
+    const leftover = () => true;
     const picked = () => readReport(stateDir, "acme")?.findings.flatMap((f) => (f.patch ? [f.patch] : [])) ?? [];
-    await securityPrecheck(s, env, { run, now: t0 });
+    await securityPrecheck(s, env, { run, leftover, now: t0 });
     expect(picked()).toEqual([]);
     for (const at of [72, 73]) {
-      expect((await securityPrecheck(s, env, { run, now: t0 + at * h })).code).toBe(0);
+      expect((await securityPrecheck(s, env, { run, leftover, now: t0 + at * h })).code).toBe(0);
       expect(picked().map((p) => `${p.source} ${p.name}@${p.from}`)).toEqual([
         "bun.lock ws@8.21.0",
         "bun.lock ws@8.22.0",
@@ -317,8 +397,8 @@ describe("daily precheck", () => {
       [74, "tools/uv.lock ws"],
       [76, "bun.lock undici"],
     ] as const) {
-      expect((await securityPrecheck(s, env, { run, now: t0 + at * h })).code).toBe(0);
-      if (at === 74) await securityPrecheck(s, env, { run, now: t0 + 75 * h });
+      expect((await securityPrecheck(s, env, { run, leftover, now: t0 + at * h })).code).toBe(0);
+      if (at === 74) await securityPrecheck(s, env, { run, leftover, now: t0 + 75 * h });
       expect(picked().map((p) => `${p.source} ${p.name}`)).toEqual([next]);
     }
   });
@@ -444,7 +524,7 @@ describe("daily precheck", () => {
     expect(asked).toBe(1);
   });
 
-  test("accepted findings about to end open a session (twice a week at most), only in the host owner; other host items never", async () => {
+  test("accepted findings about to end open a session (twice at most, the second for a leftover), only in the host owner; other host items never", async () => {
     const { s, stateDir } = product();
     const env = {
       KIT_SECURITY_BIN: binDir(),
@@ -456,7 +536,7 @@ describe("daily precheck", () => {
     const other = { id: "vuln.accept.ends.soon", ok: false, text: "not the module's item" };
     const hostCheck = () => ({ code: 1, stdout: JSON.stringify({ items: [ends, other] }) });
     const report = () => readFileSync(join(stateDir, "security", "acme", "report.md"), "utf8");
-    const at = (now: number) => securityPrecheck(s, env, { run: fakeRun({}), hostCheck, now });
+    const at = (now: number) => securityPrecheck(s, env, { run: fakeRun({}), hostCheck, leftover: () => true, now });
     const first = await at(10);
     expect(first).toMatchObject({ code: 0 });
     expect(first.line).toContain("0 patch fix(es), 1 ending acceptance(s)");
@@ -550,9 +630,9 @@ describe("daily precheck", () => {
     expect(md).not.toContain("other/web");
     expect(md).not.toContain("sudo");
     expect(digestLines(stateDir, "acme", t0 - 1)[0]).toContain("image acme/api:1");
-    expect((await securityPrecheck(s, env, { run: fakeRun({}), now: t0 + 1000 })).code).toBe(0);
-    // third session in a week: the line stays, without the fix mark
-    expect((await securityPrecheck(s, env, { run: fakeRun({}), now: t0 + 2000 })).code).toBe(1);
+    expect((await securityPrecheck(s, env, { run: fakeRun({}), leftover: () => true, now: t0 + 1000 })).code).toBe(0);
+    // third session: the line stays, without the fix mark
+    expect((await securityPrecheck(s, env, { run: fakeRun({}), leftover: () => true, now: t0 + 2000 })).code).toBe(1);
     expect(readFileSync(join(stateDir, "security", "acme", "report.md"), "utf8")).toContain("[image] image acme/api:1");
     // a stale report (the scan timer died) is never acted on
     write(t0 - 40 * 3600_000);

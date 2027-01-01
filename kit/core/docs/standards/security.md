@@ -60,9 +60,10 @@ prompt injection, and a determined attacker gets past every published one.
    `autopilot decide --head <sha>` (exit 0 = may merge, 3 = held, 75 = no verdict yet): the live-chat learned-answers
    docs PR is one (only `docs/support.md`, no code, command or link to a host the docs do not name yet;
    `support-chat-learned`, decided by the host's Kit checkout; a held answer is never served by the chat again). A
-   failing, erroring or timed-out second check holds (fail closed). A review session that ends with no valid answer holds,
-   also one the model ended in an error (exit 1: an error result, its turn limit; a steered reviewer must not keep the
-   PR waiting in a retry loop). Only the machine's failures (box not started, timeout, temporary exit 75, killed)
+   failing, erroring or timed-out second check holds (fail closed). A review session that ends with no valid answer holds
+   and says why in fixed words (no readable file, malformed, wrong nonce, an ok from a failed session), also one the
+   model ended in an error (exit 1: an error result, its turn limit; a steered reviewer must not keep the PR waiting in a
+   retry loop). Only the machine's failures (box not started, timeout, temporary exit 75, killed)
    twice give no verdict: the PR waits and the run is resumed by `autopilot retry` like a gate without a verdict
    (`gate_queue`). A box reviewer that wrote `hold` and then ran out of time still holds (the box takes its answer
    back once the unit is stopped). A
@@ -278,10 +279,15 @@ prompt injection, and a determined attacker gets past every published one.
     landed by PR number or short hash, never by subject. A bug run's Watch issue views (stack, events) go only to
     untrusted runs: the last part of the prompt, every line quoted (`> `), closed by a runner end line; the box's
     `watch` stand-in prints only those sections. A trusted bug run is told the text is withheld.
+    What the job's precheck printed is in the prompt too ("Precheck output", fenced, redacted, 4,000 characters, the
+    runner's `KIT_*:` lines left out): as text only for a run of operator or internal trust (the precheck is the
+    job's own protected code; one that quotes outsiders' text lowers the run with `KIT_INPUT_TRUST:`), as the issue
+    ids it names for any other run (its text may quote what a guard withheld).
     Why: feedback previews and Watch issue titles (anyone with the public ingest key writes them) reached release,
     security and follow-up sessions, which run with the operator profile.
     Limit: an operator session can still fetch that text with its own tools; its prompt never tells it to.
-    Check: `host/autopilot/briefing-trust.test.ts`, `host/autopilot/sandbox.test.ts` (watch in the box).
+    Check: `host/autopilot/briefing-trust.test.ts`, `host/autopilot/sandbox.test.ts` (watch in the box),
+    `host/autopilot/contract.test.ts` (precheck output).
 
 15. A boxed session reaches the public web only through the runner's egress endpoint
     (`host/autopilot/src/sandbox/egress.ts`), and only when its job lists host names: `sandbox.hosts` in

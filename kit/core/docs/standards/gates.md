@@ -73,10 +73,18 @@ Check: `bun run kit doctor --json` has no `fast-gate-rule-missing`, `git-hooks-m
 4. Every step MUST declare `inputs`, or it always runs. `kit.config.ts`, `.kit/packs/**`, the root lockfile and the
    `workspace:` packages its package depends on (transitively) are inputs of every step; of the kit itself a step's key holds only the files it reaches (`host/gates/src/kit-reach.ts`:
    imports, `@kit/*` packages, `kit/core/...` paths named by its files, command and package scripts, transitively;
-   data next to a reached file; a whole module on a non-literal dynamic import) plus the pin (`.kit/manifest.json`)
-   when it runs pinned code (a thin-vendoring stub, `kit-release`) or reads the manifest. A kit update re-runs only
-   the steps that read a changed file; comments, Markdown and kit docs are no read. A step that reads Kit files in a
-   way no file of it names (a path built from variables, an environment variable) MUST list them in `inputs`. A pure kit module test (`bun test kit/core/<file>`,
+   data next to a reached file; a whole module on a non-literal dynamic import). Files of the pinned revision
+   (thin vendoring, the `.kit/pin` link) count the same way where they are known: a step input or a path below the
+   link (`.kit/pin/core/mobile/ios/**`), an `@kit/*` package taken from the revision, a pinned file the step runs (a
+   stub, the launcher with the Kit path written out, a contract test the tree has no copy of) are keyed by the
+   content of those files. The pin itself (`.kit/manifest.json`) keys a step that names the bare link (an input
+   `.kit/pin`, `readlink .kit/pin`, a path built from it), runs `kit-release exec`, reads the manifest, or runs on a
+   machine without that revision. A kit update re-runs only the steps that read a changed file; comments, Markdown
+   and kit docs are no read. A step that reads Kit files in a way no file of it names (a path built from variables,
+   an environment variable) MUST list them in `inputs`; for the pinned revision it lists the folders it reads
+   (`.kit/pin/core/<module>/**`), never the bare link when it knows them: the bare link re-runs the step on every
+   kit update, and inputs below the link are the step's statement of what it reads there (the bare link in its own
+   scripts then no longer keys it by the pin). A pure kit module test (`bun test kit/core/<file>`,
    kit inputs only, no package import) proven on byte-identical module files in another product counts as passed
    where the fleet sync sets `KIT_GATE_SHARED_PASSES`. A gate MUST NOT be re-run to "make sure": an unchanged
    tree is a cache hit (Git common directory `kit-gate/`, or `.kit/cache/gate` without Git). A gate offloaded to
@@ -173,7 +181,12 @@ The gate never fails on an old finding: it looks only at the commits and lockfil
 applies through this gate same major.minor fixes of vulnerable dependencies and, for High/Critical ones, a fix in a
 later minor of the same major (never `0.x`, held 72 h after first seen, one package per run in every lockfile it sits in, with only
 what its new version itself requires, 2 tries per fixed version, no
-code change; majors stay a digest line and become an SLA item on the Hub, `stalls.md` rule 9). Host drift of the confirmed sshd/firewall/upgrades files is put back by the
+code change; majors stay a digest line and become an SLA item on the Hub, `stalls.md` rule 9). A fix gets one
+session, and a second only when the first left work (its ask is the next run's input, or it failed): a scan with no
+new finding opens none. A merged fix that changes dependency files only (lockfiles, their manifests) gets no release of
+its own: it goes out with the product's next release, or by itself after 72 h (`KIT_RELEASE_PENDING`); a fix of a
+High/Critical advisory rides only when the session states the package never runs in the released product
+(`devOnly`), and a `merge: "controller"` job's release stays with its controller. Host drift of the confirmed sshd/firewall/upgrades files is put back by the
 `host-security` module's hourly `heal` (listed once as "auto-fixed"); an unknown open port or a certificate within a
 week of expiry is urgent (never closed or renewed automatically). Container images and host packages
 are scanned once per host by the `host-security` module's daily timer (grype + syft, pinned, unprivileged, no

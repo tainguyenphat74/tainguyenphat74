@@ -60,8 +60,8 @@ monitor and budget alerts. Code: `kit/core/autopilot/src/report.ts`. Procedure: 
    with none of these sends no digest. It never repeats a message that was already sent. Optional fleet digest
    (`--fleet`): one line per product that had something, the quiet products on one line. On Mondays it starts with
    the speed line, which `report speed` also sends on its own at most once in 6 days: lead time p50 (run start to
-   merged/released), held % and gate p50 of the last 7 days against the week before, `slower` when lead or gate
-   grew by a fifth or held % by 5 points. A safety or quality change that costs speed says why (`speed:`).
+   merged/released), held % and gate p50 of the last 7 days against the week before, naming each measure that got
+   worse (`lead time up`, `gate time up` when it grew by a fifth, `more PRs held` when held % grew by 5 points). A safety or quality change that costs speed says why (`speed:`).
    Release streak: when 2 or more of the product's last 3 release attempts (30 days) failed, settled or not, the
    digest's second line says so (`releases failing: 2 of the last 3 (<job> <outcome> <MM-DD>; ...)`); a failure of
    the streak that is new since the last digest alone makes a digest worth sending. The line goes away after clean

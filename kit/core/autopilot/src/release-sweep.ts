@@ -37,10 +37,13 @@ export async function fixedIssues(
     signal: AbortSignal.timeout(20_000),
   });
   if (!res.ok) return null;
-  const j = (await res.json()) as {
-    issues?: { short_id?: string; work?: { state?: string | null; commit?: string | null; pr_url?: string | null } }[];
-  };
-  return (j.issues ?? [])
+  type Row = { short_id?: string; work?: { state?: string | null; commit?: string | null; pr_url?: string | null } };
+  // Watch answers with the list itself; `{ issues: [...] }` is read too. Any other shape is an error, never "no
+  // issue": the sweep read `.issues` of a bare list and marked nothing released for weeks without a word.
+  const j = (await res.json()) as Row[] | { issues?: unknown } | null;
+  const list = Array.isArray(j) ? j : j && Array.isArray(j.issues) ? (j.issues as Row[]) : null;
+  if (!list) throw new Error(`Watch /v1/issues answered neither a list nor { issues: [...] }`);
+  return list
     .filter((i) => i.short_id && i.work?.state === "fixed")
     .map((i) => ({
       id: String(i.short_id).toUpperCase(),
@@ -111,7 +114,7 @@ export async function shippedFixes(
   return out;
 }
 
-/** `fixedIssues` + `shippedFixes` for one release; never throws (a failed sweep never fails a release). */
+/** `fixedIssues` + `shippedFixes` for one release; never throws (a failed sweep never fails a release, it says why). */
 export async function sweepReleased(
   s: Settings,
   exec: Exec,
@@ -130,7 +133,9 @@ export async function sweepReleased(
       fixed.filter((i) => !skip.has(i.id)),
       prMergeCommit(s, exec, dir),
     );
-  } catch {
+  } catch (e) {
+    // stderr: the run file and the unit's journal show it; stdout stays the caller's (JSON for `record`)
+    console.error(`[release-sweep] not done, fixed issues keep their state: ${e instanceof Error ? e.message : e}`);
     return [];
   }
 }

@@ -262,4 +262,17 @@ export class GitHubDriver implements Driver {
     const contexts = [...(checks?.contexts ?? []), ...(checks?.checks ?? []).map((c) => c.context)];
     return { branch, protected: Boolean(j.protected), requiredContexts: j.protected ? [...new Set(contexts)] : [] };
   }
+
+  async branchDelete(branch: string, sha: string): Promise<void> {
+    if (branch === (await this.repoInfo()).defaultBranch)
+      throw new ForgeError("usage", `${branch} is the default branch`);
+    const b = this.json<{ protected?: boolean; commit?: { sha?: string } }>([
+      "api",
+      `repos/${this.slug()}/branches/${encodeURIComponent(branch)}`,
+    ]);
+    if (b.protected) throw new ForgeError("usage", `${branch} is a protected branch`);
+    if (!b.commit?.sha || b.commit.sha !== sha)
+      throw new ForgeError("head-moved", `branch ${branch} is at ${b.commit?.sha ?? "?"}, expected ${sha}`);
+    this.gh(["api", "-X", "DELETE", `repos/${this.slug()}/git/refs/heads/${branch}`]);
+  }
 }

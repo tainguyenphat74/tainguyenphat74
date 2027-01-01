@@ -173,6 +173,19 @@ if (fixes.includes(scenario)) {
   Bun.spawnSync(["git", "-c", "core.editor=true", "rebase", "--continue"], {
     env: { ...process.env, GIT_EDITOR: "true" },
   });
+} else if (scenario === "deps" || scenario === "deps-dev") {
+  // A security run's patch bump: the lockfile and the override in its manifest; `deps-dev` says it is tooling only.
+  writeFileSync("bun.lock", `{ "ws": "8.23.4", "n": ${n} }\n`);
+  writeFileSync("package.json", `{ "overrides": { "ws": "8.23.4" }, "n": ${n} }\n`);
+  git("add", "-A");
+  git("commit", "-q", "-m", "fix(deps): security patch ws 8.23.0 -> 8.23.4");
+  mkdirSync(".autopilot", { recursive: true });
+  const result = {
+    summary: "ws 8.23.0 -> 8.23.4, GHSA-w",
+    action: "",
+    ...(scenario === "deps-dev" ? { devOnly: true } : {}),
+  };
+  writeFileSync(join(".autopilot", "result.json"), JSON.stringify(result));
 } else if (scenario === "lessons") {
   // A run that found nothing to fix and only noted a lesson (and an owner money ask).
   mkdirSync("docs", { recursive: true });

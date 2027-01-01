@@ -7,7 +7,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BACK, type BoxFactory, cloneAt, copyBack } from "../src/sandbox/box.ts";
-import { type ContainedFactory, importWork, takeBundle } from "../src/sandbox/contained.ts";
+import { bundleRebase, type ContainedFactory, importWork, takeBundle } from "../src/sandbox/contained.ts";
 import { postlude } from "../src/sandbox/inner.ts";
 import { realExec } from "../src/util.ts";
 
@@ -65,7 +65,9 @@ export const fakeContained =
         });
         writeFileSync(join(repo, ".autopilot", ".gitignore"), "*\n");
         if (p.prompt !== undefined) writeFileSync(join(repo, ".autopilot", "prompt.md"), p.prompt);
-        const here = join(import.meta.dir, "..", "src", "sandbox", "rebase.ts");
+        // the same single file a real box gets: nothing of the runner's folder around it
+        const here = join(box, "lib", "rebase.js");
+        if (p.kind === "rebase") await bundleRebase(here);
         const command = p.kind === "rebase" ? `bun ${here} ${o.baseBranch}` : p.command;
         const env = { ...(process.env as Record<string, string>), ...(p.env as Record<string, string>) };
         const r = await realExec(["sh", "-c", command], { cwd: repo, env, stdin: p.stdin, timeoutS: p.timeoutS });

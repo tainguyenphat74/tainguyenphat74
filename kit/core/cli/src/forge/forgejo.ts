@@ -307,6 +307,17 @@ export class ForgejoDriver implements Driver {
       requiredContexts: j?.protected && j.enable_status_check ? [...(j.status_check_contexts ?? [])] : [],
     };
   }
+
+  async branchDelete(branch: string, sha: string): Promise<void> {
+    if (branch === (await this.repoInfo()).defaultBranch)
+      throw new ForgeError("usage", `${branch} is the default branch`);
+    const path = this.path(`/branches/${encodeURIComponent(branch)}`);
+    const b = await this.call<{ protected?: boolean; commit?: { id?: string } }>("GET", path);
+    if (b?.protected) throw new ForgeError("usage", `${branch} is a protected branch`);
+    if (!b?.commit?.id || b.commit.id !== sha)
+      throw new ForgeError("head-moved", `branch ${branch} is at ${b?.commit?.id ?? "?"}, expected ${sha}`);
+    await this.call("DELETE", path);
+  }
 }
 
 export const REQUIRED_CHECKS =

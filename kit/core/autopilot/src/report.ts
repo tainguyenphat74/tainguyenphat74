@@ -75,7 +75,9 @@ export const PHRASES: Record<string, string> = {
   handed: "not done automatically (FYI)",
   security: "security: held by the decision layer",
   speed_week: "speed, last 7 days (week before)",
-  slower: "slower",
+  lead_up: "lead time up",
+  gate_up: "gate time up",
+  held_up: "more PRs held",
 };
 
 const t = (s: Settings, key: string) => s.report.phrases[key] ?? PHRASES[key] ?? key.replaceAll("_", " ");
@@ -605,22 +607,26 @@ export function speedOf(ledger: Ledger, from: number, to: number): Speed {
 }
 
 /**
- * One line: this week's lead time p50, held % and gate p50 against the week before. `slower` when lead time or gate
- * p50 grew by more than a fifth or held % by more than 5 points: a safety or quality change that costs delivery speed
- * says why (a `speed:` note) instead of being found later.
+ * One line: this week's lead time p50, held % and gate p50 against the week before. It names each measure that got
+ * worse (lead time or gate p50 up by more than a fifth, held % up by more than 5 points; `slower` = any of them): a
+ * safety or quality change that costs delivery speed says why (a `speed:` note) instead of being found later.
  */
 export function speedLine(ledger: Ledger, s: Settings, now: number): { text: string; slower: boolean } {
   const week = 7 * 86400_000;
   const cur = speedOf(ledger, now - week, now);
   const prev = speedOf(ledger, now - 2 * week, now - week);
   const worse = (a: number | null, b: number | null) => a !== null && b !== null && b > 0 && a > b * 1.2;
-  const slower =
-    worse(cur.leadP50Min, prev.leadP50Min) ||
-    worse(cur.gateP50S, prev.gateP50S) ||
-    (cur.heldPct ?? 0) > (prev.heldPct ?? 0) + 5;
+  // the measures that got worse, by name: "slower" alone read as slower delivery in weeks when lead and gate time
+  // fell and only the held share rose
+  const got = [
+    worse(cur.leadP50Min, prev.leadP50Min) ? t(s, "lead_up") : "",
+    worse(cur.gateP50S, prev.gateP50S) ? t(s, "gate_up") : "",
+    (cur.heldPct ?? 0) > (prev.heldPct ?? 0) + 5 ? t(s, "held_up") : "",
+  ].filter(Boolean);
+  const slower = got.length > 0;
   const v = (x: number | null, unit: string) => (x === null ? "-" : `${x}${unit}`);
   const text = one(
-    `${t(s, "speed_week")}${slower ? ` · ${t(s, "slower")}` : ""}: lead p50 ${v(cur.leadP50Min, "m")} (${v(prev.leadP50Min, "m")}), held ${v(cur.heldPct, "%")} (${v(prev.heldPct, "%")}), gate p50 ${v(cur.gateP50S, "s")} (${v(prev.gateP50S, "s")}), ${cur.runs} ${t(s, "runs")} (${prev.runs})`,
+    `${t(s, "speed_week")}${slower ? ` · ${got.join(", ")}` : ""}: lead p50 ${v(cur.leadP50Min, "m")} (${v(prev.leadP50Min, "m")}), held ${v(cur.heldPct, "%")} (${v(prev.heldPct, "%")}), gate p50 ${v(cur.gateP50S, "s")} (${v(prev.gateP50S, "s")}), ${cur.runs} ${t(s, "runs")} (${prev.runs})`,
     200,
   );
   return { text, slower };

@@ -163,6 +163,11 @@ export interface Driver {
   releaseCreate(o: ReleaseCreate): Promise<ReleaseInfo>;
   repoInfo(): Promise<RepoInfo>;
   branchProtection(branch: string): Promise<BranchProtection>;
+  /**
+   * Delete a branch that is still at `sha` (its tip as the caller last read it). Refused: the default branch, a
+   * protected branch, a tip that moved (`head-moved`), a branch that is gone (`not-found`).
+   */
+  branchDelete(branch: string, sha: string): Promise<void>;
 }
 
 /** `kit.config.ts` `forge`: both optional; `url` is the web base for a forge on its own host or a sub-path. */

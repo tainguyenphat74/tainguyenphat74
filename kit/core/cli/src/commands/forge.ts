@@ -40,6 +40,7 @@ const USAGE = [
   "kit forge release create <tag> [--target <sha>] [--title <t>] [--notes-file <f>] [--asset <file>]... [--draft] [--prerelease]",
   "kit forge repo info",
   "kit forge repo protection [--branch <b>]",
+  "kit forge branch delete <name> --head-sha <sha>",
 ];
 
 const KEYS = USAGE.map((u) =>
@@ -51,7 +52,7 @@ const KEYS = USAGE.map((u) =>
 );
 
 /** Actions that write on the forge: under --dry-run they only answer their plan. */
-const WRITES = new Set(["pr create", "pr merge", "pr close", "status set", "release create"]);
+const WRITES = new Set(["pr create", "pr merge", "pr close", "status set", "release create", "branch delete"]);
 
 const need = (args: Args, name: string): string => {
   const v = str(args, name);
@@ -227,6 +228,13 @@ export async function forge(ctx: Ctx): Promise<Result> {
           ? `${branch}: protected, requires ${protection.requiredContexts.join(", ") || "no status"}`
           : `${branch}: not protected`;
         return ok({ ...where, protection }, line);
+      }
+      case "branch delete": {
+        // only a branch still at the tip the caller read (a merged one it checked): never a moved or reused name
+        const branch = arg("a branch name");
+        const sha = need(args, "head-sha");
+        await driver.branchDelete(branch, sha);
+        return ok({ ...where, branch, sha, deleted: true }, `deleted ${branch} (was ${sha})`);
       }
       default:
         return fail(`usage:\n  ${USAGE.join("\n  ")}`, EXIT.internal, { usage: USAGE });
