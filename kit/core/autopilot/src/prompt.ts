@@ -56,6 +56,8 @@ export interface PromptParts {
   ask?: { runId: string; action: string } | null;
   /** Every ask still open for this job, oldest first (`openAsks`); a run sees all of them, never only the newest. */
   asks?: { runId: string; action: string }[] | null;
+  /** What any job of the product already asked of the owner and still waits for (`ownerAsksOpen`). */
+  ownerAsks?: { runId: string; job: string; action: string }[] | null;
   /** The week's own-idea budget when the precheck opened this run for one (`ideas.ts`), else null. */
   ideas?: IdeaBudget | null;
   /** Follow-up runs: the open tasks of the product's other jobs (`followup.ts`). */
@@ -153,6 +155,16 @@ function askLines(p: PromptParts): string {
     `- open asks (${asks.length}, oldest first):`,
     ...asks.map((a, i) => `  ${i + 1}. from run ${a.runId}: ${text(a.action, i)}`),
     `  ${ASK_RULE.replace("Do it", "Do each")}`,
+  ].join("\n");
+}
+
+/** Owner asks of the product that still wait: named so that this run does not ask for the same step again. */
+function ownerAskLines(p: PromptParts): string {
+  const asks = (p.ownerAsks ?? []).slice(-5);
+  if (!asks.length) return "";
+  return [
+    "- already asked of the owner and still waiting (do not ask for the same step again in other words: if it is all you need, leave `action` empty and name that run in `summary`):",
+    ...asks.map((a) => `  - ${a.job} run ${a.runId}: ${a.action.replace(/\s+/g, " ").slice(0, 300)}`),
   ].join("\n");
 }
 
@@ -283,7 +295,7 @@ export function buildPrompt(s: Settings, job: Job, p: PromptParts): string {
       ideaPrompt(job.ownIdeasPerWeek ?? 0, p.ideas ?? null),
       p.contained ? CONTAINED_LINE : "",
       sourcesLine(job, p),
-      effectsPromptLines(job, lastEffects(s.stateDir, s.product, job.id)),
+      effectsPromptLines(job, lastEffects(s.stateDir, s.product, job.id), s.listingHosts),
       servicesLine(job),
       // one line: a title with line breaks cannot start a section of its own
       p.issue ? `- claimed for you: ${p.issue.id} ${p.issue.title.replace(/\s+/g, " ")}`.trimEnd() : "",
@@ -297,6 +309,7 @@ export function buildPrompt(s: Settings, job: Job, p: PromptParts): string {
       job.kind === "bugfix" ? HARD_REPRO_LINE : "",
       p.issueWithheld ? ISSUE_WITHHELD_LINE : "",
       askLines(p),
+      ownerAskLines(p),
       p.tasks?.length ? `- open tasks (oldest first):\n${taskLines(s, p.tasks)}` : "",
     ]
       .filter(Boolean)

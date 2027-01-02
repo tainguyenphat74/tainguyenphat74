@@ -65,6 +65,39 @@ async function post(b: DataBackend, intent: string, input: Record<string, unknow
   throw new Error("unreachable");
 }
 
+interface Envelope {
+  ok?: boolean;
+  data?: unknown;
+  meta?: { coverage?: string; cost_usd?: number };
+  next?: { input?: { job_id?: unknown } } | null;
+  error?: { code?: string; message?: string };
+}
+
+/** One intent call; the backend's envelope, or an Error naming the backend's code (never the key). */
+async function envelopeOf(
+  b: DataBackend,
+  intent: string,
+  input: Record<string, unknown>,
+  fetchImpl: Fetch,
+  waits: number[],
+): Promise<Envelope> {
+  const response = await post(b, intent, input, fetchImpl, waits);
+  const body = (await response.json().catch(() => null)) as Envelope | null;
+  if (!response.ok || !body?.ok) {
+    const why = body?.error
+      ? `${String(body.error.code ?? "error").slice(0, 40)}: ${String(body.error.message ?? "").slice(0, 200)}`.trim()
+      : "no envelope";
+    // The answer's text is the backend's: never let it carry the key into a log line.
+    throw new Error(`data backend ${intent}: HTTP ${response.status} ${why}`.replaceAll(b.key, "***"));
+  }
+  return body;
+}
+
+const rowsOf = (body: Envelope): Record<string, unknown>[] =>
+  Array.isArray(body.data)
+    ? body.data.filter((row): row is Record<string, unknown> => typeof row === "object" && row !== null)
+    : [];
+
 /** One intent call; the rows, or an Error naming the backend's code (never the key). */
 export async function backendRows(
   b: DataBackend,
@@ -73,23 +106,34 @@ export async function backendRows(
   fetchImpl: Fetch = fetch,
   waits: number[] = RETRY_AFTER_MS,
 ): Promise<Record<string, unknown>[]> {
-  const response = await post(b, intent, input, fetchImpl, waits);
-  const body = (await response.json().catch(() => null)) as {
-    ok?: boolean;
-    data?: unknown;
-    meta?: { coverage?: string };
-    error?: { code?: string; message?: string };
-  } | null;
-  if (!response.ok || !body?.ok) {
-    const why = body?.error
-      ? `${String(body.error.code ?? "error").slice(0, 40)}: ${String(body.error.message ?? "").slice(0, 200)}`.trim()
-      : "no envelope";
-    // The answer's text is the backend's: never let it carry the key into a log line.
-    throw new Error(`data backend ${intent}: HTTP ${response.status} ${why}`.replaceAll(b.key, "***"));
-  }
+  const body = await envelopeOf(b, intent, input, fetchImpl, waits);
   if (body.meta?.coverage === "pending") throw new Error(`data backend ${intent}: answered a job, not rows`);
-  if (!Array.isArray(body.data)) return [];
-  return body.data.filter((row): row is Record<string, unknown> => typeof row === "object" && row !== null);
+  return rowsOf(body);
+}
+
+/**
+ * An intent the backend runs as a job (`meta.coverage` "pending", `next.input.job_id`): followed with the free
+ * `jobs.get {job_id, wait_s}` until it has rows or `waitS` seconds passed. Also returns what the backend says the
+ * call cost (`meta.cost_usd`). A job not finished in time is an Error; the same input with the same `request_id`
+ * picks it up again.
+ */
+export async function backendJobRows(
+  b: DataBackend,
+  intent: string,
+  input: Record<string, unknown>,
+  waitS = 300,
+  fetchImpl: Fetch = fetch,
+  waits: number[] = RETRY_AFTER_MS,
+): Promise<{ rows: Record<string, unknown>[]; costUsd: number }> {
+  const until = Date.now() + waitS * 1000;
+  let body = await envelopeOf(b, intent, input, fetchImpl, waits);
+  while (body.meta?.coverage === "pending") {
+    const id = body.next?.input?.job_id;
+    if (typeof id !== "string" || Date.now() >= until)
+      throw new Error(`data backend ${intent}: the job did not finish in ${waitS} s`);
+    body = await envelopeOf(b, "jobs.get", { job_id: id, wait_s: 40 }, fetchImpl, waits);
+  }
+  return { rows: rowsOf(body), costUsd: Number(body.meta?.cost_usd) || 0 };
 }
 
 /** Search Console `searchAnalytics/query` body -> the intent input (final data, as the direct call reads). */

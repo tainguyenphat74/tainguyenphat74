@@ -12,7 +12,7 @@ Do ONE task that most improves how searchers find the product's site, then stop.
      pages already serves is `skipped` with a `skip_reason`; take the next one. When the post or refresh ships, set
      the item's `status: "used"`, `used_by: "<slug>"` and `used_at` in the same commit. Then go to step 3.
    - **No item for the task:** never guess a keyword for a new post. Write `keyword queue empty` in the run summary
-     (the keywords job picks it up) and read the search numbers in the briefing (section `search`): low-CTR pages, queries at position 8-30
+     (the keywords job picks it up) and read the search numbers in the briefing (section `search`; `ranks`: what fell on today's result pages): low-CTR pages, queries at position 8-30
      and sitemap pages without impressions, from 28 days of clicks, impressions, CTR and average position
      (collected into watch by a script). When the briefing has none, stop.
 2. A refresh without a queue item: the first that applies, in this order (add it to the queue as a `used` refresh item,

@@ -147,6 +147,9 @@ merge freeze, exit codes, idempotent steps): `release-contract.md`.
     `kit/core/rollout/src/compat.ts`), `gate full` step `kit:compat-replay` replays every shipped client version
     against the candidate server and, as a second target, the previous one: the commit the live release names
     (`previous.live`/`previous.command`), shallow-fetched when the checkout lacks it, else the step fails.
+    A gate sent to the build queue sends this step too when the job's copy holds that commit (an ancestor of HEAD,
+    no submodules): the caller reads the live commit once and hands it to the job (`KIT_COMPAT_PREVIOUS`); else the
+    calling machine runs the step.
     In the autopilot's OS sandbox (no network) the step runs only outside it: skipped as unaffected when the change
     leaves its inputs alone (`compat.json` `inputs`, else `compat/**` plus the folders the targets' `serve` commands
     `cd` into), held for the host when it touches them; the release gate runs it in full.

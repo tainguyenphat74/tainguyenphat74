@@ -20,7 +20,7 @@ import { passDirectory } from "../../../gates/src/cache.ts";
 import { productEnv, productKitCommand, releaseUrgency, runningPin } from "../../../gates/src/pin.ts";
 import { commandNeeds } from "../commands/doctor-release.ts";
 import { CLI_MAIN } from "../forge/open.ts";
-import { type ProofParts, proofDiff, proofKey, proofParts, treeHash } from "../proof.ts";
+import { hasSharedProof, type ProofParts, proofDiff, proofKey, proofParts, treeHash } from "../proof.ts";
 import { reachStatus } from "./reach.ts";
 import { runnerWords, said } from "./reason.ts";
 import { cleanResult, judge, MAX_RESULT_BYTES, parseResult, type ReleaseResult, type Verdict } from "./result.ts";
@@ -192,7 +192,10 @@ export function planRelease(
 }
 
 export interface ProofState {
-  /** `reused`: a complete full-gate proof of this exact tree, config, lockfile, toolchain and Kit exists here. */
+  /**
+   * `reused`: a complete full-gate proof of this exact tree, config, lockfile, toolchain and Kit exists here (in this
+   * checkout, or recorded by this user's gate of the identical tree in another clone on this machine).
+   */
   state: "reused" | "missing" | "app";
   key: string | null;
   parts: ProofParts | null;
@@ -209,7 +212,8 @@ export function proofState(root: string, proof: "gate" | "app"): ProofState {
   const dir = passDirectory(root);
   const parts = proofParts(root, "full+complete", treeHash(root));
   const key = proofKey(parts);
-  if (existsSync(join(dir, `${key}.json`))) return { state: "reused", key, parts, differs: [] };
+  // recorded in this checkout, or by this user's gate of the identical tree in another clone (proof.ts store)
+  if (existsSync(join(dir, `${key}.json`)) || hasSharedProof(key)) return { state: "reused", key, parts, differs: [] };
   // the newest recorded complete full proof, to say which part moved
   let newest: { t: number; parts: ProofParts } | null = null;
   if (existsSync(dir))
@@ -387,10 +391,13 @@ export function giveBackToOwner(
 
 /** A complete full gate (every step run or reused, none skipped), no commit status: it records the tree's proof. */
 const defaultGate = async (root: string) => {
+  // this gate is nobody's offloaded half: a caller list inherited from an outer gate would drop steps for a caller
+  // that never runs them
+  const { KIT_GATE_OFFLOADED: _o, KIT_GATE_CALLER_STEPS: _c, ...outer } = process.env;
   const r = Bun.spawnSync(["bun", CLI_MAIN, "gate", "full", "--no-status"], {
     cwd: root,
     // the release's qualifying gate: its build-queue jobs are urgent like the release command (users wait on it)
-    env: { ...process.env, KIT_GATE_REQUIRE_COMPLETE: "1", ...releaseUrgency() },
+    env: { ...outer, KIT_GATE_REQUIRE_COMPLETE: "1", ...releaseUrgency() },
     stdio: ["ignore", "inherit", "inherit"],
   });
   giveBackToOwner(root);
@@ -664,6 +671,7 @@ export async function runRelease(o: RunOptions): Promise<RunReport> {
         const ts = performance.now();
         const sm = await smokeAfterRelease(rel, {
           env: facts,
+          cwd: o.root,
           evidenceDir: join(s.stateDir, "smoke", s.product),
           targets: result?.targets ?? [],
           runRollback: async (cmd, extra) => (await runCommand(cmd, o.root, { ...facts, ...extra }, 900)).code,

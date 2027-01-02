@@ -2,7 +2,7 @@
 /**
  * Search numbers and index submissions, no agent (kit/core/docs/standards/tracking.md rule 12).
  *
- *   bun kit/core/autopilot/scripts/search.ts collect [--site https://<domain>] [--days 5] [--pages 200] [--queries 500] [--no-health] [--dry-run]
+ *   bun kit/core/autopilot/scripts/search.ts collect [--site https://<domain>] [--days 5] [--pages 200] [--queries 500] [--no-health] [--no-rank] [--no-reviews] [--dry-run]
  *   bun kit/core/autopilot/scripts/search.ts submit  [--site https://<domain>] [--state <file>] [--dry-run]
  *
  * `collect` (a daily host timer): Google Search Console and Bing Webmaster daily totals of the last `--days` days
@@ -47,6 +47,17 @@
  *
  * `DATA_BACKEND_URL` + `DATA_BACKEND_KEY` (optional, `search-backend.ts`): `collect` reads the same numbers through a
  * data backend's typed site intents instead of the engines (the backend holds their credentials); `submit` is unchanged.
+ * With a backend `collect` also checks live ranks (`search-rank.ts`, unless `--no-rank`): where the site stands today
+ * on the result pages of its queue keywords and its Search Console queries, and which sites stand above it, as
+ * `rank_row` events, only from value the backend has already paid for (each query in the country it is searched in
+ * most). Options: `--rank-seconds N` (time budget,
+ * default 540), `--rank-wait N` (seconds to wait for another product's pass, default 600), `--rank-lang xx` and
+ * `--rank-market XX` (the Search Console queries' language and market, default the queue's main language),
+ * `--rank-queue F` (default `docs/seo/keywords.json`), `--rank-state F`.
+ * With a backend `collect` also reads, once a week, the store reviews of the apps the product names in
+ * `docs/market.md` section `## Competitor apps` (`store-reviews.ts`, unless `--no-reviews`) as `review_row` events,
+ * again only from value the backend has already paid for. Options: `--reviews-limit N` (reviews per app and store a
+ * read, default 500), `--reviews-seconds N` (default 600), `--reviews-country xx` (default us), `--reviews-state F`.
  */
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -61,7 +72,18 @@ import {
   type GscDim,
   gscRowsOf,
 } from "./search-backend.ts";
+import {
+  beatOf,
+  mainCountryRows,
+  type QueryRow,
+  queueItems,
+  rankItems,
+  rankLock,
+  rankPass,
+  stateDir,
+} from "./search-rank.ts";
 import { checkSite, gscHealth, healthItems } from "./site-health.ts";
+import { marketText, reviewItems, reviewPass } from "./store-reviews.ts";
 
 const DAY = 86_400_000;
 const TIMEOUT = 60_000;
@@ -424,13 +446,17 @@ async function collect(
   limits: { pages: number; queries: number },
   dryRun: boolean,
   health = true,
+  rank: RankOptions | null = null,
+  reviews: ReviewOptions | null = null,
 ): Promise<void> {
+  const began = Date.now();
   const domain = site.hostname.replace(/^www\./, "");
   const end = new Date(Date.now() - DAY).toISOString().slice(0, 10);
   const start = new Date(Date.now() - days * DAY).toISOString().slice(0, 10);
   const rowStart = new Date(Date.now() - ROW_DAYS * DAY).toISOString().slice(0, 10);
   const metrics: Metric[] = [];
   let rows: SearchRow[] = [];
+  let rankQueries: QueryRow[] | null = null;
   const failed: ReturnType<typeof readFailure>[] = [];
   const data = dataBackend();
   if (data) console.log("search data: through DATA_BACKEND_URL");
@@ -469,6 +495,14 @@ async function collect(
           return [];
         });
       rows = gscRows(byPage, byQuery, sitemap, rowStart, limits);
+      // rank checks read each query in the country it is searched in most (its own position there)
+      if (data && rank)
+        rankQueries = await query({ ...window, dimensions: ["query", "country"] })
+          .then(mainCountryRows)
+          .catch((e: Error) => {
+            console.log(`rank: queries by country not read (${masked(e.message)}): checked in the main market`);
+            return null;
+          });
       const count = (k: string, zero: boolean) =>
         rows.filter((r) => r.kind === k && (r.impressions === 0) === zero).length;
       console.log(
@@ -503,17 +537,115 @@ async function collect(
   const items = [...metricItems(product, metrics), ...rowItems(product, end, rows), ...issues, ...failed];
   const url = process.env.WATCH_URL?.trim();
   const key = process.env.WATCH_KEY?.trim();
+  const queries: QueryRow[] = rankQueries ?? rows.filter((r) => r.kind === "query");
   if (dryRun || !url || !key) {
     console.log(dryRun ? "dry run: not sent" : "not sent: WATCH_URL or WATCH_KEY is not set");
     for (const m of metrics) console.log(`  ${m.day} ${m.key} ${m.value}`);
     for (const r of rows.slice(0, 5))
       console.log(`  ${r.kind} ${r.key} ${r.clicks}/${r.impressions} pos ${r.position}`);
+    if (dryRun && data && rank) await ranks(data, site, product, queries, rank, true);
+    if (dryRun && data && reviews) await storeReviews(data, product, reviews, null);
     return;
   }
   if (await sendToWatch(url, key, items))
     console.log(
       `watch: sent ${metrics.length} metric and ${rows.length} search_row events, ${issues.length} search-health errors`,
     );
+  if (!data) return;
+  if (rank)
+    try {
+      const checked = await ranks(data, site, product, queries, rank, false);
+      const day = new Date().toISOString().slice(0, 10);
+      if (checked.length && (await sendToWatch(url, key, rankItems(product, day, checked, COLLECTOR_PROPS, uuidOf))))
+        console.log(`watch: sent ${checked.length} rank_row events`);
+    } catch (error) {
+      console.log(`rank: failed (${masked((error as Error).message)})`);
+    }
+  if (!reviews) return;
+  // the collect is a bounded unit: after a long rank pass the reviews wait for tomorrow's collect
+  const left = Math.floor(COLLECT_BUDGET_S - (Date.now() - began) / 1000);
+  if (left < 60) console.log("reviews: skipped today (the collect ran long), the apps wait for tomorrow");
+  else await storeReviews(data, product, { ...reviews, seconds: Math.min(reviews.seconds, left) }, { url, key });
+}
+
+/** Seconds of one collect after which no store-review read starts (schedulers bound the whole collect). */
+const COLLECT_BUDGET_S = 1200;
+
+export interface ReviewOptions {
+  limit: number;
+  seconds: number;
+  country: string;
+  stateFile?: string;
+}
+
+/** The weekly store-review read of this product (`store-reviews.ts`); `watch` = where the rows go, none = dry run. */
+async function storeReviews(
+  data: DataBackend,
+  product: string,
+  o: ReviewOptions,
+  watch: { url: string; key: string } | null,
+) {
+  try {
+    const { rows, save } = await reviewPass({
+      backend: data,
+      market: marketText(),
+      country: o.country,
+      stateFile: o.stateFile ?? join(stateDir(), `${product}.reviews.json`),
+      limit: o.limit,
+      seconds: o.seconds,
+      dryRun: !watch,
+    });
+    if (!watch) return;
+    if (rows.length) {
+      if (!(await sendToWatch(watch.url, watch.key, reviewItems(product, rows, COLLECTOR_PROPS, uuidOf)))) return;
+      console.log(`watch: sent ${rows.length} review_row events`);
+    }
+    save();
+  } catch (error) {
+    console.log(`reviews: failed (${masked((error as Error).message)})`);
+  }
+}
+
+export interface RankOptions {
+  seconds: number;
+  waitS: number;
+  queueFile: string;
+  stateFile?: string;
+  lang?: string;
+  market?: string;
+}
+
+/** The live rank pass of this product (`search-rank.ts`), one product at a time on the machine. */
+async function ranks(
+  data: DataBackend,
+  site: URL,
+  product: string,
+  queries: QueryRow[],
+  o: RankOptions,
+  dryRun: boolean,
+) {
+  const dir = stateDir();
+  const release = dryRun ? () => {} : await rankLock(dir, o.waitS * 1000);
+  if (!release) {
+    console.log(`rank: skipped today (another product's pass held the lock for ${o.waitS} s)`);
+    return [];
+  }
+  try {
+    return await rankPass({
+      backend: data,
+      site,
+      product,
+      queue: queueItems(o.queueFile),
+      queries,
+      main: { ...(o.lang ? { lang: o.lang } : {}), ...(o.market ? { market: o.market } : {}) },
+      stateFile: o.stateFile ?? join(dir, `${product}.rank.json`),
+      seconds: o.seconds,
+      dryRun,
+      beat: beatOf(dir),
+    });
+  } finally {
+    release();
+  }
 }
 
 /** ingest headers: the project key, plus the server identity when a write token is configured */
@@ -753,7 +885,7 @@ if (import.meta.main) {
   const siteArg = opt("site") ?? (manifest?.product.domain ? `https://${manifest.product.domain}` : undefined);
   if ((command !== "collect" && command !== "submit") || !siteArg) {
     console.error(
-      "usage: search.ts collect|submit [--site https://<domain>] [--days N] [--pages N] [--queries N] [--no-health] [--state F] [--dry-run]",
+      "usage: search.ts collect|submit [--site https://<domain>] [--days N] [--pages N] [--queries N] [--no-health] [--no-rank] [--state F] [--dry-run]",
     );
     process.exit(1);
   }
@@ -762,6 +894,33 @@ if (import.meta.main) {
   const product = process.env.WATCH_PROJECT?.trim() || manifest?.product.id || site.hostname;
   if (command === "collect") {
     const limits = { pages: Number(opt("pages") ?? 200), queries: Number(opt("queries") ?? 500) };
-    await collect(site, product, Math.max(1, Number(opt("days") ?? 5)), limits, dryRun, !rest.includes("--no-health"));
+    const rank: RankOptions | null = rest.includes("--no-rank")
+      ? null
+      : {
+          seconds: Math.max(10, Number(opt("rank-seconds") ?? 540)),
+          waitS: Math.max(0, Number(opt("rank-wait") ?? 600)),
+          queueFile: opt("rank-queue") ?? join("docs", "seo", "keywords.json"),
+          ...(opt("rank-state") ? { stateFile: opt("rank-state") as string } : {}),
+          ...(opt("rank-lang") ? { lang: opt("rank-lang") as string } : {}),
+          ...(opt("rank-market") ? { market: opt("rank-market") as string } : {}),
+        };
+    const reviews: ReviewOptions | null = rest.includes("--no-reviews")
+      ? null
+      : {
+          limit: Math.min(1000, Math.max(1, Number(opt("reviews-limit") ?? 500))),
+          seconds: Math.max(10, Number(opt("reviews-seconds") ?? 600)),
+          country: (opt("reviews-country") ?? "us").toLowerCase(),
+          ...(opt("reviews-state") ? { stateFile: opt("reviews-state") as string } : {}),
+        };
+    await collect(
+      site,
+      product,
+      Math.max(1, Number(opt("days") ?? 5)),
+      limits,
+      dryRun,
+      !rest.includes("--no-health"),
+      rank,
+      reviews,
+    );
   } else await submit(site, opt("state") ?? join(".kit", "deploys", "search-submitted.json"), dryRun, product);
 }

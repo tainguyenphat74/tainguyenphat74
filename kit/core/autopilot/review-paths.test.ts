@@ -176,3 +176,36 @@ test("event and report distinguish absent, unknown and explicitly zero session c
     rmSync(s.stateDir, { recursive: true, force: true });
   }
 });
+
+test("a change in another repository is judged against that repository's own protected list (decide --dir)", async () => {
+  const s = settings();
+  const contained = (file: string, o?: { protectedPaths: string[] }) =>
+    mergeDecision(s, commands(file), ".", job, "run", "untrusted", "contained", [], "HEAD", undefined, "", o);
+  const reason = async (file: string, o?: { protectedPaths: string[] }) => {
+    const d = await contained(file, o);
+    return d.allow ? "allow" : d.reason;
+  };
+  // the product default list: a script is protected, whatever the job adds
+  expect(await reason("scripts/x.ts")).toBe("untrusted input changed protected paths (scripts/x.ts)");
+  // the other repository's list replaces it: its own entries hold, a path only the product list names does not
+  const own = { protectedPaths: ["lib/guard/**"] };
+  expect(await reason("lib/guard/a.ts", own)).toBe("untrusted input changed protected paths (lib/guard/a.ts)");
+  expect(await reason("scripts/x.ts", own)).not.toContain("protected paths");
+  // an operator run never takes it (its own job list stands)
+  expect(
+    await mergeDecision(
+      s,
+      commands("scripts/x.ts"),
+      ".",
+      job,
+      "run",
+      "operator",
+      "operator",
+      [],
+      "HEAD",
+      undefined,
+      "",
+      own,
+    ),
+  ).toEqual({ allow: true });
+});

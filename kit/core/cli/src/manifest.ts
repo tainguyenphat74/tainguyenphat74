@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { isCommandStub, layoutFree } from "../../config/bin/command-stub.ts";
 import manifestSchema from "../schemas/manifest.schema.json" with { type: "json" };
 import { type Args, str } from "./args.ts";
 import type { FeedbackConfig } from "./feedback.ts";
@@ -250,7 +251,30 @@ export type FileState = "pristine" | "customized" | "deleted";
 export function fileState(root: string, path: string, installedHash: string): FileState {
   const current = hashFile(join(root, path));
   if (current === null) return "deleted";
-  return current === installedHash ? "pristine" : "customized";
+  if (current === installedHash) return "pristine";
+  // a thin-vendoring command stub the product's formatter re-wrapped is still the Kit's stub, not a customization
+  return STUB_PATH.test(path) && isCommandStub(path, readFileSync(join(root, path), "utf8"))
+    ? "pristine"
+    : "customized";
+}
+
+const STUB_PATH = /(?:^|[-/])(?:cli|adapter)\.ts$/;
+const FORMATTED = /\.(?:[cm]?[jt]sx?|jsonc?|css)$/;
+
+/**
+ * True when the product's file and the Kit's file differ by layout only (line breaks, indentation, the comma a
+ * formatter adds before a closing bracket): a formatter ran over a Kit-owned file. Such a file is restored by the
+ * update instead of being handed to an agent as a customization.
+ */
+export function sameLayoutFree(mine: string, kitFile: string): boolean {
+  if (!FORMATTED.test(mine)) return false;
+  try {
+    const a = readFileSync(mine, "utf8");
+    const b = readFileSync(kitFile, "utf8");
+    return a.length < 1_000_000 && b.length < 1_000_000 && layoutFree(a) === layoutFree(b);
+  } catch {
+    return false;
+  }
 }
 
 export interface ModuleDrift {

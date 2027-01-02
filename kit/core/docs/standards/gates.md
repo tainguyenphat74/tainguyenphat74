@@ -84,7 +84,10 @@ Check: `bun run kit doctor --json` has no `fast-gate-rule-missing`, `git-hooks-m
    an environment variable) MUST list them in `inputs`; for the pinned revision it lists the folders it reads
    (`.kit/pin/core/<module>/**`), never the bare link when it knows them: the bare link re-runs the step on every
    kit update, and inputs below the link are the step's statement of what it reads there (the bare link in its own
-   scripts then no longer keys it by the pin). A pure kit module test (`bun test kit/core/<file>`,
+   scripts then no longer keys it by the pin). An input that names a module the product takes from the pin
+   (`kit/core/watch/swift/**`, as the pack steps do) also names that folder of the pinned revision: such a step
+   needs no list of its own; one whose scripts read another pinned folder through the link adds it
+   (`gates.steps.<id>.inputs`). A pure kit module test (`bun test kit/core/<file>`,
    kit inputs only, no package import) proven on byte-identical module files in another product counts as passed
    where the fleet sync sets `KIT_GATE_SHARED_PASSES`. A gate MUST NOT be re-run to "make sure": an unchanged
    tree is a cache hit (Git common directory `kit-gate/`, or `.kit/cache/gate` without Git). A gate offloaded to

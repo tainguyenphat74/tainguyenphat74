@@ -14,6 +14,7 @@ import {
 import { builtinModules } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, posix, resolve } from "node:path";
+import { commandStubText } from "../../config/bin/command-stub.ts";
 import { hashFile } from "./fsx.ts";
 import { type Kit, moduleFiles } from "./kitsource.ts";
 import { isLinked, packsDir } from "./lanes.ts";
@@ -424,19 +425,11 @@ export function stubText(rel: string): string {
  * The stub kept at a command the thin copy leaves out (RUN_CLI): a rollout command runs the pinned revision's file, a
  * channel adapter runs `kit channel <id>` of the pinned CLI. Any way a product reaches the path still runs it.
  */
-export function commandStubText(rel: string): string {
-  const ch = /^kit\/packs\/channels\/([a-z0-9][a-z0-9-]*)\/adapter\.ts$/.exec(rel)?.[1];
-  const launcher = posix.relative(posix.dirname(rel), "kit/core/config/bin/kit.ts");
-  const what = ch
-    ? `runs \`kit channel ${ch}\` of the product's pinned Kit revision`
-    : "runs this command of the product's pinned Kit revision";
-  const call = ch
-    ? `forward("kit/core/cli/src/main.ts", ["channel", "${ch}", ...process.argv.slice(2)], false, true);`
-    : `forward("${rel}", process.argv.slice(2), false, true);`;
-  // imported instead of run: fail loudly (a product that imports it names its path, which keeps the real file)
-  return `#!/usr/bin/env bun\n// Kit thin vendoring (kit.vendor "sdk"): ${what}.\nimport { forward } from "${launcher}";\n\nif (!import.meta.main) throw new Error("${rel} is a Kit thin-vendoring command stub: run it, or name its path so the copy keeps it");\n${call}\n`;
-}
+export { commandStubText };
+
 const commandStubs = new Map<string, string>();
+/** True for a command stub this run wrote to a temp dir: no file a later reader (an agent's three-way merge) can open. */
+export const isRunStub = (abs: string): boolean => [...commandStubs.values()].includes(abs);
 /** `out` plus a stub for every command of `all` it leaves out. */
 function withCommandStubs(
   all: { rel: string; abs: string }[],

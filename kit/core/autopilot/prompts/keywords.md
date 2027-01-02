@@ -10,6 +10,8 @@ page, no site code. The `blog` job writes the best `new` item every week first, 
   `add_refresh`, items that fail), `new_per_week`, `langs` and `markets`, `seeds`, `competitors`, `data` (the paid keyword data
   source and its weekly budget), and `search`: queries at position 8-30, queries already in the top 7, rising
   queries, pages by impressions, low-CTR pages, sitemap pages without impressions.
+- `ranks`: today's result pages: keywords that fell, queue keywords not listed, positions 11-30 (refresh items),
+  the sites above us.
 - `growth`: people per first-touch channel (which channels and topics bring users who sign up or pay).
 - `feedback` and `watch`: what users ask and report. A question asked 3+ times with no page is a strong topic.
 - The product: `README.md`, `docs/`, the site's pages and its blog content dir (the site package `AGENTS.md` names it).

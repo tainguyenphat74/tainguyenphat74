@@ -6,6 +6,7 @@ import { cap, deliver as deliverTo, type ReportIo, reportMail } from "../../conf
 import { advisorCalls, advisorSummary } from "./advisor.ts";
 import { environmental, waitsForOwner } from "./asks.ts";
 import { Ledger, type ReportRow } from "./ledger.ts";
+import { digestLines as quarantineLines } from "./quarantine.ts";
 import { digestLines } from "./security/state.ts";
 import { ATTEMPT_CAP, cappedSince, TO_DIGEST } from "./signal.ts";
 import { unboxedLines } from "./trust/unboxed.ts";
@@ -430,7 +431,12 @@ export async function digest(ledger: Ledger, s: Settings, io: ReportIo = {}): Pr
   const decided = [...new Set(runs.flatMap((r) => growthDecisions(r.summary)))];
   // findings the daily security scan saw first since the last digest (precheck report, no agent needed)
   // the lever line first: the digest's caps never cut it
-  const security = [...unboxedLines(s.stateDir, p, since), ...digestLines(s.stateDir, p, since)];
+  // and the quarantine's one line: counts of the flagged reports it read since the last digest (rule 2)
+  const security = [
+    ...unboxedLines(s.stateDir, p, since),
+    ...digestLines(s.stateDir, p, since),
+    ...quarantineLines(s.stateDir, p, since),
+  ];
   // real-signal rule (`autopilot.md` rule 18): issues that reached the fix-run cap, and fixes or asks of jobs that act
   // on no real signal, which the follow-up job hands here instead of to an agent session
   const capped = cappedSince(s.stateDir, p, since).map((c) => `${c.id} ${one(c.title, 50)}`);

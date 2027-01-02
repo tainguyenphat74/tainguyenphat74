@@ -8,7 +8,7 @@ import { assertPin } from "../../gates/src/pin.ts";
 import { retryMinute } from "./busy-retry.ts";
 import { costTagEnv, findJob, loadSettings, resolveJob, toCron } from "./config.ts";
 import { agedOpen, fileBreach } from "./issue-age.ts";
-import { parseFixes, queueTransition } from "./issues.ts";
+import { queueTransition } from "./issues.ts";
 import { KIT_COMMAND_TIMEOUT_S } from "./kit.ts";
 import { Ledger } from "./ledger.ts";
 import { syncMonitors } from "./monitors.ts";
@@ -24,7 +24,7 @@ import {
 } from "./outbox.ts";
 import { retryBusy, runJob } from "./pipeline.ts";
 import { runReleaseHooks } from "./release-hooks.ts";
-import { sweepReleased } from "./release-sweep.ts";
+import { fixesIn, fixesLogArgs, sweepReleased } from "./release-sweep.ts";
 import { cameBack, digest, fleetDigest, flushReports, reportNoStart, speedLine, speedReport } from "./report.ts";
 import { acquireReleaseLock, catchUp, listen, pausedBy, quotaPausedUntil, releaseWaitS, trigger } from "./trigger.ts";
 import { EXIT, type Settings } from "./types.ts";
@@ -61,8 +61,11 @@ const USAGE = `autopilot <command> [--json] [--repo <dir>]
                             write the relay file (0600) from the provider's env var (CLAUDE_CODE_OAUTH_TOKEN of
                             \`claude setup-token\`, ANTHROPIC_API_KEY, OPENAI_API_KEY) or stdin; never printed; an
                             identical file is left alone; --check: exit 0 same, 1 differs or missing, writes nothing
-  decide --head <sha> [--trust untrusted|hostile] [--job <id>]  the merge decision of a change made outside the
-                            runner from outsiders' text (security.md rule 4, second check incl.): exit 0 = may merge, 3 = held
+  decide --head <sha> [--trust untrusted|hostile] [--job <id>] [--dir <checkout> --paths <file>]
+                            the merge decision of a change made outside the
+                            runner from outsiders' text (security.md rule 4, second check incl.): exit 0 = may merge, 3 = held;
+                            --dir: the change is in another repository's checkout (one a job of this product lands
+                            changes in), judged against its own protected globs (--paths: one per line, # = comment)
   retry                     start again the scheduled jobs whose start found every agent lease taken (\`skipped /
                             busy\`), once their 30 min wait is over; for up to 6 h, then the job's row is \`failed /
                             busy\`. Nothing due = ends at once, no agent session
@@ -87,7 +90,7 @@ const USAGE = `autopilot <command> [--json] [--repo <dir>]
                             decision / the failure (a newer failed run counts again); the note says what settled it.
                             A run this ledger lacks (another runner's, a scratch run's) is read from watch
   record --summary <text> [--job <job>|adhoc] [--result ok|failed|abandoned] [--outcome <word>] [--issue ID,ID]
-         [--fixes-from <git range>] [--issue-state pr_open|fixed|released|blocked|none] [--pr URL] [--commit SHA]
+         [--fixes-from <git range> [--fixes-paths REGEX]] [--issue-state pr_open|fixed|released|blocked|none] [--pr URL] [--commit SHA]
          [--release R] [--settles RUN_ID,RUN_ID] [--actor WHO] [--started ISO] [--ended ISO] [--key K] [--ask TEXT]
                             record work done OUTSIDE the runner (agent session, transient unit, manual merge or
                             release) as one ad-hoc run: ledger row + \`autopilot.run\` event (the hub shows it), Watch
@@ -283,14 +286,50 @@ async function command(pos: string[], flags: Record<string, string>, rest: strin
     const head = flags.head ?? "";
     const trust = flags.trust || "untrusted";
     if (!/^[0-9a-f]{40}$/.test(head) || !["untrusted", "hostile"].includes(trust))
-      return fail("usage: autopilot decide --head <40-hex sha> [--trust untrusted|hostile] [--job <id>]");
+      return fail(
+        "usage: autopilot decide --head <40-hex sha> [--trust untrusted|hostile] [--job <id>] [--dir <checkout> --paths <file>]",
+      );
+    // A change one of this product's jobs made in ANOTHER repository (a vendor fixing its library from users' reports):
+    // the same decision, on that checkout and against that repository's own protected list. The product's default
+    // list describes a product repository, so `--dir` never goes without `--paths` (no list = nothing protected), and
+    // `--paths` never replaces the list of the product's own checkout.
+    if (!flags.dir !== !flags.paths) return fail("autopilot decide: --dir and --paths go together");
+    let other: { dir: string; protectedPaths: string[] } | null = null;
+    if (flags.dir) {
+      const dir = resolve(flags.dir);
+      let globs: string[];
+      try {
+        globs = readFileSync(resolve(flags.paths ?? ""), "utf8")
+          .split("\n")
+          .map((l) => l.trim())
+          .filter((l) => l && !l.startsWith("#"));
+      } catch {
+        return fail(`autopilot decide: cannot read --paths ${flags.paths}`);
+      }
+      if (!globs.length) return fail("autopilot decide: --paths names no glob (fail closed)");
+      if (!existsSync(join(dir, ".git"))) return fail(`autopilot decide: --dir ${dir} is no git checkout`);
+      other = { dir, protectedPaths: globs };
+    }
     const { mergeDecision } = await import("./pipeline.ts");
     const { reviewInBox } = await import("./review.ts");
     const { ulid } = await import("./util.ts");
     const job = flags.job ? findJob(s, flags.job) : resolveJob({ id: "learned", kind: "support" }, s.agent.toolsets);
     const runId = ulid();
-    const d = await mergeDecision(s, realExec, s.repoDir, job, runId, trust, "contained", [], head, (diff) =>
-      reviewInBox({ s, exec: realExec, env: process.env, runId, job, diff }),
+    // the other checkout is the repository everything reads (base fetch, secret scan, the review's base tree)
+    const at = other ? { ...s, repoDir: other.dir } : s;
+    const d = await mergeDecision(
+      at,
+      realExec,
+      at.repoDir,
+      job,
+      runId,
+      trust,
+      "contained",
+      [],
+      head,
+      (diff) => reviewInBox({ s: at, exec: realExec, env: process.env, runId, job, diff }),
+      "",
+      other ? { protectedPaths: other.protectedPaths } : {},
     );
     const human = d.allow ? `decide ${head.slice(0, 12)}: allow` : `decide ${head.slice(0, 12)}: held: ${d.reason}`;
     if (d.allow) return ok({ ...d }, human);
@@ -463,14 +502,21 @@ async function command(pos: string[], flags: Record<string, string>, rest: strin
       };
       const issues = list(flags.issue);
       if (flags["fixes-from"]) {
-        const log = Bun.spawnSync(["git", "-c", "safe.directory=*", "log", "--format=%B%x00", flags["fixes-from"]], {
+        // --fixes-paths: the release shipped one target of several; only a commit that touches its paths counts
+        let only: RegExp | null = null;
+        try {
+          only = flags["fixes-paths"] ? new RegExp(flags["fixes-paths"]) : null;
+        } catch {
+          return fail(`--fixes-paths ${flags["fixes-paths"]}: not a regular expression`);
+        }
+        const log = Bun.spawnSync(["git", ...fixesLogArgs(flags["fixes-from"])], {
           cwd: s.repoDir,
           stdout: "pipe",
           stderr: "pipe",
         });
         if (log.exitCode !== 0) return fail(`--fixes-from: git log ${flags["fixes-from"]}: ${log.stderr.toString()}`);
-        issues.push(...parseFixes(log.stdout.toString()));
-      }
+        issues.push(...fixesIn(log.stdout.toString(), only));
+      } else if (flags["fixes-paths"]) return fail("--fixes-paths needs --fixes-from <git range>");
       const state = flags["issue-state"];
       if (state && !["claimed", "pr_open", "fixed", "released", "blocked", "none"].includes(state))
         return fail(`--issue-state ${state}: pr_open|fixed|released|blocked|none`);
@@ -503,7 +549,11 @@ async function command(pos: string[], flags: Record<string, string>, rest: strin
           cwd: s.repoDir,
           timeoutS: 120,
         }).catch(() => null);
-        for (const f of await sweepReleased(s, realExec, s.repoDir, rel.commit, process.env, { skip: rel.issues })) {
+        for (const f of await sweepReleased(s, realExec, s.repoDir, rel.commit, process.env, {
+          skip: rel.issues,
+          // --fixes-paths: this release shipped those paths only
+          ...(flags["fixes-paths"] ? { only: new RegExp(flags["fixes-paths"]) } : {}),
+        })) {
           queueTransition(ledger, s, rel, f.id, "released", {
             commit: f.commit,
             release: rel.release,

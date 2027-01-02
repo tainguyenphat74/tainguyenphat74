@@ -395,6 +395,26 @@ describe("copy back", () => {
     expect(() => readFileSync(join(to, "notes.json"))).toThrow(); // not on the list: never copied
     writeFileSync(join(from, "answer.json"), "x".repeat(300 * 1024));
     expect(copyBack(from, to).join()).toContain("answer.json dropped");
+    // files the request list names by a plain file name come back with it (an effect's `file` field); nothing else
+    writeFileSync(join(from, "answer.json"), "{}");
+    writeFileSync(join(from, "fix.patch"), "--- a\n+++ b\n");
+    writeFileSync(join(from, "other.patch"), "not named");
+    symlinkSync(join(d, "secret"), join(from, "link.patch"));
+    writeFileSync(
+      join(from, "effects.json"),
+      JSON.stringify([
+        {
+          op: "land",
+          args: { patch: "fix.patch", also: "link.patch", path: "../secret", back: "result.json", n: "notes.json" },
+        },
+      ]),
+    );
+    copyBack(from, to);
+    expect(readFileSync(join(to, "fix.patch"), "utf8")).toBe("--- a\n+++ b\n");
+    expect(readFileSync(join(to, "notes.json"), "utf8")).toBe("[]"); // named: copied; which field takes it is the runner's check
+    for (const gone of ["other.patch", "link.patch", "secret"]) expect(() => readFileSync(join(to, gone))).toThrow();
+    expect(() => readFileSync(join(to, "result.json"))).toThrow(); // still the link of above: never through a name
+    rmSync(join(from, "link.patch"));
     // the box replaced its .autopilot folder by a link to a runner path: nothing is read through it
     const linked = join(d, "box2");
     mkdirSync(linked);

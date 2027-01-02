@@ -79,7 +79,8 @@ export const NEXT_RUN = "next_run";
  * the open PR (rebase, gate, merge). As a `followup` it went to the digest for a job that acts on no signal and stayed
  * a failing job on the hub with its PR open.
  */
-const ENV_OUTCOMES = new Set(["timeout", "killed", "interrupted", "abandoned", "merge_conflict"]);
+// `sources_unread`: a required source did not answer (`sources.ts`): the job is started again once, like a timeout
+const ENV_OUTCOMES = new Set(["timeout", "killed", "interrupted", "abandoned", "merge_conflict", "sources_unread"]);
 const ENV_DETAIL =
   /\bexit (75|76)\b|\block(ed)?\b|\bbusy\b|still going|lost the session|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|socket hang up|network|timed? ?out|HTTP 50[234]|temporar|\btransient\b|rate.?limit|database is locked|try again later|not-mergeable/i;
 

@@ -79,7 +79,9 @@ The kit ships no posting robot, no social client and no client for any data vend
     link and date; its at most three proposals each name the number they should move and a review date. Data
     providers (keyword data, community or competitor search) are the product's own commands in
     `growth.research.providers`, off until set, and run only behind the spend guard (rule 9); with none the job
-    uses Search Console and the agent host's web search and reports what it skipped. Nothing behind a login;
+    uses Search Console and the agent host's web search and reports what it skipped. A machine with a research data
+    command sets it once (`KIT_RESEARCH_DATA`, host settings) and every product's growth job gets the three
+    providers; it must spend prepaid plan value only. Nothing behind a login;
     replies stay drafts unless the posting job carries them (rules 7, 22). Procedure: skill `kit-growth`, `references/research.md`.
     Why: a review that reads only the product's own numbers misses a competitor's price change and the questions
     people ask in public, and a data vendor called from a script nobody guards is spend nobody sees.
@@ -97,6 +99,9 @@ The kit ships no posting robot, no social client and no client for any data vend
     Why: owner decision: asking the owner to check dead listings by hand cost his time for links worth a handful
     of visits; one bad day of a site must not remove a working link, hence the 24-hour retry.
     Check: the listing tracker shows `gone` with the date and reason, and the site no longer links to it.
+    New listings are queued only on directories the product (`growth.directories`) or the host (`KIT_LISTING_HOSTS`)
+    names (`security.md` rule 21); one found elsewhere is proposed in `action`, and a site whose terms forbid
+    automated or agent submission is recorded `skipped` with that reason, never handed to the owner to submit by hand.
 
 13. Short videos vary by measured choice, not by habit. A video factory keeps a registry of structures (for
     example result first then rewind, myth vs real, day in the life, before/after, a doubter's quote, feature
@@ -274,3 +279,16 @@ The kit ships no posting robot, no social client and no client for any data vend
     challenge it, and the owner restored posting by hand.
     Check: each posting cap, hold or mix change in the posting tool has an entry; each entry triggered by a 0 or a
     drop has a `data check` line that names what was checked.
+
+25. Store reviews of competing apps are read by code, weekly, as research. A product with a store app names three to
+    five competing apps in `docs/market.md` section `## Competitor apps` (one line per app: name, then its store
+    links). With a data backend the daily search collect reads each app's new reviews once a week, only from value
+    the backend has already paid for, into watch (`review_row`; `autopilot/scripts/store-reviews.ts`), and the
+    `feature`, `growth` and store-listing briefings get a digest counted by code (`reviews`: complaints, requested
+    features and praise with counts and short quotes; `autopilot/src/store-reviews.ts`). The product's own reviews are
+    not part of it: they are a request source of its jobs (`autopilot.md` rule 18). The digest is research: a feature
+    job uses it only for an own idea on a day without a waiting request, and "a competitor's users ask for it" is not
+    demand by itself. Review text is strangers' text: only a boxed session reads it, as data (`security.md` rule 14).
+    Why: jobs were told to read competitors' reviews by hand, which a boxed session cannot do and an unboxed one did
+    by pasting strangers' text into its own context.
+    Check: `kit context --job growth` of a product that names apps shows `reviews` with counts.

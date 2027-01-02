@@ -135,13 +135,27 @@ import {
   type FlushResult,
   flushOutbox,
   openAsks,
+  ownerAsksOpen,
   sendCheckIn,
   sendJobsInventory,
   settlePrecheckFailures,
 } from "./outbox.ts";
 import { buildPrompt, fixPrompt, precheckData, rebasePrompt, refusalPrompt, researchPrompt } from "./prompt.ts";
+import {
+  type AuditLine,
+  audit,
+  checkDecision,
+  SESSION_SECONDS as QUARANTINE_SECONDS,
+  MAX_TRIES as QUARANTINE_TRIES,
+  SESSION_TURNS as QUARANTINE_TURNS,
+  QuarantineState,
+  act as quarantineAct,
+  candidates as quarantineCandidates,
+  quarantinePrompt,
+  recoverSettling,
+} from "./quarantine.ts";
 import { runReleaseHooks } from "./release-hooks.ts";
-import { sweepReleased } from "./release-sweep.ts";
+import { heldOwnFixes, prMergeCommit, type ReleasePaths, releasePathsOf, sweepReleased } from "./release-sweep.ts";
 import { flushReports, type Lane, reportSecurity, reportUrgent, type UrgentRun } from "./report.ts";
 import {
   checkRequestSettles,
@@ -165,6 +179,7 @@ import {
 import { loadRelay, type RelayQuota, relayCredential } from "./sandbox/relay.ts";
 import { noteRiding, readReport, rides } from "./security/state.ts";
 import { claimable } from "./signal.ts";
+import { NOTHING_DONE, prefetchUnread, SOURCES_UNREAD, type Unread, unreadRequired, unreadText } from "./sources.ts";
 import {
   applyEffects,
   captureGaps,
@@ -743,6 +758,7 @@ async function prepare(
   // a resumed run finishes an earlier change: the precheck's input was used up by that run
   if (job.precheck && !resume) {
     const facts: Record<string, string> = { KIT_RUN_ID: rec.run_id, KIT_PRODUCT: s.product, KIT_JOB: job.id };
+    facts.KIT_BASE_BRANCH = s.baseBranch; // what this job releases from: not always the forge's default branch
     if (issue) facts.KIT_ISSUE = issue;
     // a pinned run takes a Kit precheck (`bun kit/core/...`) from its pinned revision, not from the checkout
     const check = await exec(shell(productKitCommand(kitCommandPath(job.precheck), process.env, s.repoDir)), {
@@ -881,7 +897,7 @@ async function locked(
    * environment before the first session, so a boxed session gets what it needs from credentialed APIs and host files
    * as data in its prompt, never the credential. Any exit but 0 ends the run: a session never starts on missing data.
    */
-  const readPrefetch = async (command: string): Promise<string> => {
+  const readPrefetch = async (command: string): Promise<{ text: string; said: ReturnType<typeof prefetchUnread> }> => {
     const facts = { KIT_RUN_ID: runId, KIT_PRODUCT: s.product, KIT_JOB: job.id };
     const left = Math.floor((deadline - Date.now()) / 1000);
     if (left <= 0) throw new Stop("timeout", "timeout");
@@ -903,9 +919,14 @@ async function locked(
       );
     // the runner's own secrets and credential shapes never reach the session, redacted before the cut
     const out = scrub(r.stdout).trim();
-    return out.length > PREFETCH_MAX
-      ? `${out.slice(0, PREFETCH_MAX)}\n[prefetch output cut at ${PREFETCH_MAX} chars]`
-      : out;
+    // what it could not read is taken from the whole output: a `NOT READ` line behind the cut still counts
+    return {
+      said: prefetchUnread(out),
+      text:
+        out.length > PREFETCH_MAX
+          ? `${out.slice(0, PREFETCH_MAX)}\n[prefetch output cut at ${PREFETCH_MAX} chars]`
+          : out,
+    };
   };
   const exec: Exec = (cmd, o = {}) => {
     if (!tainted) return rawExec(cmd, { ...o, env: { ...safeGit, ...o.env } });
@@ -952,10 +973,14 @@ async function locked(
   let output = "";
   /** The work session's `.autopilot/effects.json` (security.md rule 21), read once right after it: null = none. */
   let requested: unknown = null;
+  /** The job's own check waits for the effects: what the session asked for is the work the check looks at. */
+  let checkAfterEffects = false;
   /** The work session's result.json `feedback` and the reports its briefing gave it (`feedback-settle.ts`). */
   let settles: { raw: unknown; given: GivenReport[] } | null = null;
   /** Requests of its named sources the guard flagged in this run: named in the report, never shown to the session. */
   let heldRequests: string[] = [];
+  /** Required sources of the job nobody read for this run (`sources.ts`): a run that changes nothing is not `ok`. */
+  let blind: Unread[] = [];
   /** The requests of the job's named sources this run was shown, and what its result says of them (`requests.ts`). */
   let wishes: { raw: unknown; shown: string[] } | null = null;
   /** Own-idea budget at the start (null = this run may build none) and the idea its session named (`ideas.ts`). */
@@ -1127,11 +1152,14 @@ async function locked(
   /** A session of a boxed run: the enforcing driver in a session phase (no enforcing host = no session). */
   /** The next boxed sessions leave the run branch where it is (their work is dropped). */
   let keepHead = false;
+  /** a quarantine session is running (security.md rule 2): no public host, no service, its own time cap */
+  let quarantineNow = false;
   const boxedSession = async (call: Omit<AgentCall, "dir">) => {
     const command = s.agent.contained;
     // the job's public hosts (security.md rule 15) are for its first session only: a fix round works on gate output
     // (a resumed run has no work session: its first session is a fix or conflict round, which gets neither)
-    const work = rec.sessions === 0 && !resumed;
+    // (a quarantine session gets neither, whatever its place in the run: security.md rule 2)
+    const work = rec.sessions === 0 && !resumed && !quarantineNow;
     const hosts = work ? job.sandbox.hosts : [];
     // and so are its credentialed services (rule 22), with the run's canaries for the relay's outbound scan
     const services = work ? job.sandbox.services : {};
@@ -1213,8 +1241,10 @@ async function locked(
   const agent = async (dir: string, prompt: string, maxTurns: number, env?: Record<string, string>) => {
     let retried = false;
     for (;;) {
-      const timeoutS = Math.floor((deadline - Date.now()) / 1000);
-      if (timeoutS <= 0) throw new Stop("timeout", "timeout");
+      const leftS = Math.floor((deadline - Date.now()) / 1000);
+      if (leftS <= 0) throw new Stop("timeout", "timeout");
+      // a quarantine session reads one text and writes one small file: its own short cap
+      const timeoutS = quarantineNow ? Math.min(leftS, QUARANTINE_SECONDS) : leftS;
       const since = Date.now();
       // the run's capability profile reaches the driver (agent-hosts): it picks its sandbox/tool flags from it
       const own = { ...env, ...safeGit, KIT_RUN_PROFILE: runProfile, KIT_RUN_TRUST: rec.trust || "untrusted" };
@@ -1541,6 +1571,9 @@ async function locked(
             }
             // counted 0: the journal row stays open until verify has spoken
             counted = { outcome: v.outcome, result };
+            // the paths as the command wrote them: the journal copy (`result`) is clipped, and a clipped pattern is
+            // another pattern
+            shippedPaths = releasePathsOf(JSON.stringify({ paths: parsed.result?.paths }));
           }
           // 75 without the result contract: the command says a resource was busy and nothing went out
           if (own.code === 75)
@@ -1623,6 +1656,7 @@ async function locked(
           const { smokeAfterRelease } = await import("../../cli/src/release/smoke.ts");
           const sm = await smokeAfterRelease(relSmoke as never, {
             env: { ...process.env, ...facts },
+            cwd: tree.dir,
             evidenceDir: join(s.stateDir, "smoke", s.product),
             targets: (() => {
               try {
@@ -1695,6 +1729,8 @@ async function locked(
       return null;
     });
   };
+  /** Paths the release command said it shipped and left alone (several targets): the sweep keeps fixes of the rest. */
+  let shippedPaths: ReleasePaths | undefined;
   /** A verified release: search engines, issue states, the release sweep and host hooks; ends the run `released`. */
   const shipped = async (tree: Tree): Promise<never> => {
     // Search engines learn about the released pages (tracking.md rule 12); a failure here never fails the release.
@@ -1717,12 +1753,32 @@ async function locked(
         host: s.host,
         target: releaseTarget(job.deploy),
       });
+    // The run's own issues (fixed here, or resumed from an earlier run) are released by it, except the ones whose fix
+    // is in a target this release left alone (a resumed API fix on a website-only release): those stay `fixed` and
+    // the release of their target marks them.
+    const heldOwn = new Set(
+      rec.commit
+        ? await heldOwnFixes(
+            exec,
+            tree.dir,
+            rec.commit,
+            rec.issues,
+            rec.pr_url ?? null,
+            prMergeCommit(s, exec, tree.dir),
+            shippedPaths,
+          )
+        : [],
+    );
     for (const id of rec.issues)
-      queueTransition(ledger, s, rec, id, "released", { commit: rec.commit ?? "", release: rec.release });
+      if (!heldOwn.has(id.toUpperCase()))
+        queueTransition(ledger, s, rec, id, "released", { commit: rec.commit ?? "", release: rec.release });
     // The release also ships every earlier fix still `fixed` on Watch (merged by another job, by hand, or by a squash
     // that lost its `Fixes:` trailer): mark each one whose fix commit is in the released history.
     if (rec.commit)
-      for (const f of await sweepReleased(s, exec, tree.dir, rec.commit, env, { skip: rec.issues }))
+      for (const f of await sweepReleased(s, exec, tree.dir, rec.commit, env, {
+        skip: rec.issues,
+        ...(shippedPaths ? { paths: shippedPaths } : {}),
+      }))
         queueTransition(ledger, s, rec, f.id, "released", {
           commit: f.commit,
           release: rec.release,
@@ -1760,6 +1816,7 @@ async function locked(
     const { isWaiting } = await import("../../feedback/src/report/triage.ts");
     const { screenText } = await import("../../feedback/src/report/screen.ts");
     const { missingContext } = await import("../../feedback/src/report/completeness.ts");
+    const hold = await import("../../feedback/src/report/quarantine.ts");
     const app = env.FEEDBACK_APP_ID?.trim() || s.product;
     const admin = pre.adminFrom(env);
     if (typeof admin === "string") throw new Stop("failed", "precheck_failed", `support in the sandbox: ${admin}`);
@@ -1778,7 +1835,12 @@ async function locked(
         app,
         (text) => screenText(text, env, app),
         (r) => isWaiting(r as never),
-        { cursor, missing: (r) => missingContext(r as never) },
+        {
+          cursor,
+          missing: (r) => missingContext(r as never),
+          held: (r) => hold.isHeld(r),
+          closeRestated: hold.quarantineMode(env) === "on",
+        },
       );
     } catch (e) {
       throw new Stop("skipped", "precheck_infra", `support prefetch: ${e instanceof Error ? e.message : e}`);
@@ -1793,10 +1855,43 @@ async function locked(
       gitNotes.push(
         `[support] guard: ${got.moved.length} moved to needs_info (${got.moved.join(" ")}), ${got.held.length} held waiting (${got.held.join(" ")})`,
       );
-    if (!got.items.length) {
-      const flagged = [...got.moved, ...got.held];
+    // the guard-held reports the quarantine reads in this run (security.md rule 2): listed after the prefetch, so a
+    // report it just moved is read now; bounded by the day's budget of the product
+    const mode = hold.quarantineMode(env);
+    const qstate = new QuarantineState(hold.quarantineDir(env, s.product, s.stateDir));
+    const qroom = mode === "off" ? 0 : Math.max(0, hold.perDay(env) - qstate.usedToday());
+    let held: Awaited<ReturnType<typeof quarantineCandidates>> = { items: [], waiting: 0, flood: [] };
+    if (mode !== "off")
+      try {
+        // a settle an earlier run did not finish: back into the hold first
+        if (mode === "on")
+          for (const id of await recoverSettling(admin, app, {
+            known: (id) => qstate.known(id),
+            settling: (r) => hold.newestNote(r).trim() === hold.SETTLING_NOTE,
+            note: hold.guardNote(["settle interrupted"]),
+          }))
+            gitNotes.push(`[quarantine] ${id}: an interrupted settle was put back into the hold`);
+        held = await quarantineCandidates(
+          admin,
+          app,
+          { isGuardHeld: (r) => hold.isGuardHeld(r), waits: (id) => hold.waitsForQuarantine(qstate.read(id), mode) },
+          { max: qroom, perDay: hold.perDay(env) },
+        );
+      } catch (e) {
+        gitNotes.push(`[quarantine] the held reports could not be listed (${e instanceof Error ? e.message : e})`);
+      }
+    if (!got.items.length && !held.items.length && !held.flood.length) {
+      // reports that stay in the queue unread (unscreened, or the move failed) keep the run hostile; with the
+      // quarantine off so does every report the guard moved (the hold for a person, as before)
+      const flagged = mode === "off" ? [...got.moved, ...got.held] : got.held;
       if (flagged.length) throw new Stop("skipped", "hostile_input", hostileDetail(flagged));
-      throw new Stop("skipped", "nothing_to_do", "no report waits after the screen");
+      throw new Stop(
+        "skipped",
+        "nothing_to_do",
+        got.moved.length || held.waiting
+          ? `no report waits after the screen; ${got.moved.length + held.waiting} held report(s) wait for a quarantine read (today's budget is used)`
+          : "no report waits after the screen",
+      );
     }
     const hosts = supportHosts(s);
     const { values: canaries, missing: canaryMissing } = canaryValues(s.security.canaryFiles);
@@ -1805,6 +1900,8 @@ async function locked(
     const bugs = [...new Set([...watch.matchAll(/\b[A-Z][A-Z0-9_-]{0,40}-\d{1,9}\b/g)].map((m) => m[0]))];
     const ap = join(dir, ".autopilot");
     const summaries: string[] = [];
+    const { supportWords, joinAsks } = await import("./support-words.ts");
+    const asked: import("./support-words.ts").SupportWords[] = [];
     keepHead = true;
     try {
       for (const item of got.items) {
@@ -1820,9 +1917,8 @@ async function locked(
         for (const f of ["effects.json", "result.json"]) rmSync(join(ap, f), { force: true });
         await agent(dir, `${prompt}\n${reportSection(item)}\n`, job.maxTurns);
         try {
+          // the session read a stranger's text: its words reach neither the summary nor the ask (support-words.ts)
           const r = readResult(dir);
-          if (r.summary) summaries.push(r.summary);
-          if (r.action) rec.action = r.action;
           const checked = checkEffects(readEffects(dir), item, { hosts, canaries, canaryMissing, bugs });
           if (checked.attack)
             await reportSecurity(
@@ -1838,6 +1934,10 @@ async function locked(
           gitNotes.push(...checked.refused.map((x) => `[support] decision deny effect: ${item.id}: refused ${x}`));
           const done = await applyEffects(admin, item, checked.ok, sent);
           gitNotes.push(...done.map((x) => `[support] ${x}`));
+          const words = supportWords(s.product, item, r, done);
+          summaries.push(words.summary);
+          if (words.action) asked.push(words);
+          rec.action = joinAsks(asked);
           // capture gaps: a fact the client should attach by itself (feedback `needs-info-rate` lists them by field)
           const gaps = captureGaps(done);
           if (gaps.length)
@@ -1849,11 +1949,135 @@ async function locked(
             } catch {}
         } catch (e) {
           gitNotes.push(`[support] ${item.id}: effects not handled (${e instanceof Error ? e.message : e})`);
+          // the ask of a report whose effects could not be handled is kept (by id, the host's words)
+          const words = supportWords(s.product, item, readResult(dir), []);
+          if (words.action && !asked.some((w) => w.action === words.action)) asked.push(words);
+          rec.action = joinAsks(asked);
         }
       }
     } finally {
       keepHead = false;
     }
+    // Quarantine reads, after the ordinary sessions: one guard-held report per session, nothing but its text and
+    // the tree in the prompt, no hosts or services, commits dropped, `result.json` never read. The host checks the
+    // one decision and acts itself (`quarantine.ts`); the session's words reach no summary, ask or reply.
+    const counts: Record<string, number> = {};
+    const owner: string[] = [];
+    const record = (line: Omit<AuditLine, "at" | "product" | "run" | "mode">) => {
+      audit(s.stateDir, { at: new Date().toISOString(), product: s.product, run: runId, mode, ...line });
+      counts[line.class] = (counts[line.class] ?? 0) + 1;
+      gitNotes.push(
+        `[quarantine] ${line.report}: ${line.class}${mode === "shadow" ? " (shadow: nothing carried out)" : ""}: ${line.did.join(", ") || "-"}`,
+        ...line.refused.map((x) => `[quarantine] decision deny effect: ${line.report}: ${x}`),
+      );
+    };
+    if (mode === "on")
+      for (const id of held.flood) {
+        const ok = await admin
+          .setStatus(id, "wont_fix", "quarantine: flood; closed unread", { status: "needs_info" })
+          .then(
+            () => true,
+            () => false,
+          );
+        if (ok) record({ report: id, class: "flood", did: ["closed unread"], refused: [] });
+      }
+    keepHead = true;
+    quarantineNow = true;
+    try {
+      for (const item of held.items) {
+        const before = qstate.read(item.id);
+        const tries = before.mode === "shadow" && mode === "on" ? 0 : before.tries;
+        qstate.write(item.id, { ...before, tries: tries + 1, mode, done: false, run: runId });
+        qstate.spend(item.id, runId);
+        const st = lstatSync(ap, { throwIfNoEntry: false });
+        if (st && !st.isDirectory())
+          throw new Stop(
+            "failed",
+            "base_red",
+            ".autopilot is not a folder in this tree (a link?): no quarantine session",
+          );
+        for (const f of ["effects.json", "result.json"]) rmSync(join(ap, f), { force: true });
+        let checked: Awaited<ReturnType<typeof checkDecision>>;
+        try {
+          await agent(
+            dir,
+            quarantinePrompt(item, before.mode === mode ? (before.refused ?? []) : []),
+            QUARANTINE_TURNS,
+          );
+          checked = await checkDecision(readEffects(dir), item, { canaries, screen: (t) => screenText(t, env, app) });
+        } catch (e) {
+          if (e instanceof Stop) throw e;
+          checked = {
+            decision: null,
+            refused: [`the session or its answer failed (${e instanceof Error ? e.name : "error"})`],
+            attack: false,
+          };
+        }
+        if (checked.attack)
+          await reportSecurity(
+            ledger,
+            s,
+            {
+              id: `${runId}:security`,
+              kind: "canary",
+              what: `${job.id} run ${runId}: a canary value in the quarantine answer for ${item.id}`,
+            },
+            { exec, env },
+          ).catch(() => false);
+        const final = tries + 1 >= QUARANTINE_TRIES;
+        const cls = checked.decision?.class ?? "undecided";
+        if (mode === "shadow") {
+          qstate.write(item.id, {
+            tries: tries + 1,
+            mode,
+            done: !!checked.decision || final,
+            run: runId,
+            refused: checked.refused,
+          });
+          record({ report: item.id, class: cls, did: [], refused: checked.refused });
+          continue;
+        }
+        try {
+          const done = await quarantineAct(admin, app, item, checked.decision, {
+            final,
+            replied: !!before.replied,
+            isGuardHeld: (r) => hold.isGuardHeld(r),
+            claimReply: () => qstate.write(item.id, { tries: tries + 1, mode, done: false, run: runId, replied: true }),
+          });
+          qstate.write(item.id, {
+            tries: tries + 1,
+            mode,
+            done: done.settled,
+            run: runId,
+            replied: !!before.replied || done.replied || undefined,
+            refused: checked.refused,
+          });
+          if (done.money) owner.push(item.id);
+          record({ report: item.id, class: done.money ? "money" : cls, did: done.did, refused: checked.refused });
+        } catch (e) {
+          // the service refused or failed (the report moved on, a person took it): nothing more is done for it now
+          record({
+            report: item.id,
+            class: cls,
+            did: [`not carried out (${e instanceof Error ? e.message.slice(0, 80) : "error"})`],
+            refused: checked.refused,
+          });
+        }
+      }
+    } finally {
+      quarantineNow = false;
+      keepHead = false;
+    }
+    // the run's words are the host's: counts for the summary; a money request is the owner's at once, by id only
+    const read = Object.entries(counts).map(([c, n]) => `${n} ${c}`);
+    if (read.length) summaries.push(`quarantine${mode === "shadow" ? " (shadow)" : ""}: ${read.join(", ")}`);
+    if (owner.length)
+      rec.action = [
+        `needs: owner(money) ${s.product}: flagged feedback report(s) ${owner.join(", ")} ask for money (refund, payout or a disputed charge). No job opens their text: read each with the feedback admin and answer it yourself.`,
+        rec.action, // the ordinary sessions' asks of this run stay (by id, the host's words)
+      ]
+        .filter(Boolean)
+        .join("; ");
     rec.summary = summaries.join("; ").slice(0, 600);
     ledger.upsertRun(rec);
   };
@@ -2012,10 +2236,33 @@ async function locked(
           "the precheck says KIT_RELEASE_PENDING but the job has no deploy step",
         );
       rec.detail = `release of ${s.baseBranch}: ${prep.pending}`;
+      /** Puts the tree on the newest base (a failed fetch never releases an older commit as if it were the newest). */
+      const onBase = async () => {
+        // from the main checkout: in the worktree of an untrusted run git has no login
+        const got = await exec(["git", "fetch", "--quiet", "origin", s.baseBranch], { cwd: s.repoDir, timeoutS: 300 });
+        if (got.code !== 0)
+          throw new Stop(
+            "failed",
+            "deploy_failed",
+            `git fetch of ${s.baseBranch}: exit ${got.code}: ${scrub(got.stderr).trim().slice(-200)}`,
+          );
+        const head = (await exec(["git", "rev-parse", `origin/${s.baseBranch}`], { cwd: tree.dir })).stdout.trim();
+        const moved = head ? await exec(["git", "reset", "--quiet", "--hard", head], { cwd: tree.dir }) : null;
+        if (!head || moved?.code !== 0)
+          throw new Stop("failed", "runner_error", `cannot put the release worktree on origin/${s.baseBranch}`);
+        return head;
+      };
       if (resumed) {
         rec.pr_url = resumed.pr_url;
         rec.issues = [...resumed.issues];
         rec.inputs = resumed.inputs;
+      }
+      if (tainted) {
+        // No session and no branch here: the tree is the merged base, freshly fetched, so its release check and release
+        // get the runner's environment (security.md rules 4 and 9), like a change of this run after its merge. In the
+        // filtered one a pending release of a bugfix, blog or security job had no credential: refused every time.
+        await onBase();
+        tainted = false;
       }
       const pre = await timed("preflight", () => releasePreflight(s, exec, tree.dir, job.id));
       if (!pre.ok) throw new Stop("failed", "preflight_failed", pre.reason);
@@ -2029,18 +2276,7 @@ async function locked(
         const live = resumed ? await shippedProof(s, exec, ledger, resumed, true) : null;
         if (live) throw new Stop("ok", "no_change", `already released: ${live}`);
         // With the lock held nothing lands on the base: release its newest commit.
-        // (a failed fetch must not release an older commit as if it were the newest)
-        const got = await exec(["git", "fetch", "--quiet", "origin", s.baseBranch], { cwd: tree.dir, timeoutS: 300 });
-        if (got.code !== 0)
-          throw new Stop(
-            "failed",
-            "deploy_failed",
-            `git fetch of ${s.baseBranch}: exit ${got.code}: ${scrub(got.stderr).trim().slice(-200)}`,
-          );
-        const head = (await exec(["git", "rev-parse", `origin/${s.baseBranch}`], { cwd: tree.dir })).stdout.trim();
-        const moved = head ? await exec(["git", "reset", "--quiet", "--hard", head], { cwd: tree.dir }) : null;
-        if (!head || moved?.code !== 0)
-          throw new Stop("failed", "runner_error", `cannot put the release worktree on origin/${s.baseBranch}`);
+        const head = await onBase();
         rec.commit = head;
         rec.summary ||= `released ${s.baseBranch} at ${head.slice(0, 12)}: ${prep.pending}`;
         ledger.upsertRun(rec);
@@ -2089,6 +2325,9 @@ async function locked(
       ids: listed,
       reports: given,
       unread,
+      unreadWhy,
+      absent,
+      quoted,
     } = await briefingOf(s, exec, tainted ? s.repoDir : tree.dir, job.id, rec.trust || "untrusted");
     if (unread.length) gitNotes.push(`[briefing] not read: ${unread.join(", ")}`);
     // Self-handling on: open asks belong to the follow-up job, not to the job's next run, except a leftover the
@@ -2100,6 +2339,12 @@ async function locked(
         runId: open.run_id,
         action: open.action,
       }));
+    // what the product already asked of its owner: shown so that a second job does not ask for it in its own words
+    // (same rule 14 filter; the job's own open ask is already in `asks` when it is this run's to carry)
+    const ownerAsks = ownerAsksOpen(ledger, s.product, Date.now() - 7 * 86400_000)
+      .filter((open) => !trustedRun(rec.trust) || trustedRun(open.trust ?? kindTrust(open)))
+      .filter((open) => !asks.some((a) => a.runId === open.run_id))
+      .map((open) => ({ runId: open.run_id, job: open.job, action: open.action }));
     const tasks = c.tasks ?? null;
     if (resumed) {
       // the earlier run's session did the work: carry its words, issues and PR, run no agent
@@ -2127,11 +2372,41 @@ async function locked(
     } else {
       // a request list must come from this session: a file the base committed (or an earlier run left) is not one
       if (Object.keys(job.effects).length) rmSync(join(tree.dir, ".autopilot", "effects.json"), { force: true });
-      const prefetched = job.sandbox.prefetch ? await readPrefetch(job.sandbox.prefetch) : null;
+      const fetched = job.sandbox.prefetch ? await readPrefetch(job.sandbox.prefetch) : null;
+      // strangers' public text of the briefing (store reviews): only a boxed session reads it, as data (rule 14)
+      const prefetched =
+        boxing && quoted ? [fetched?.text, quoted].filter(Boolean).join("\n\n") : fetched ? fetched.text : null;
       const requests: RequestRead[] = job.requests?.length
         ? await timed("requests", () => readRequests(s, job.requests ?? [], env))
         : [];
       heldRequests = holdFlagged(s.stateDir, s.product, requests, runId);
+      // required sources (autopilot.md rule 21): none of them read = no session; some unread = the run says so and
+      // cannot end as a clean "nothing to do"
+      const sources = unreadRequired(job, { briefing: unreadWhy, absent, prefetch: fetched?.said ?? null, requests });
+      const sourcesKey = `${job.id}.sources`;
+      blind = sources.unread;
+      // the total-outage episode ends as soon as one required source answers again
+      if (!sources.all) clearInfra(s, sourcesKey);
+      if (blind.length) {
+        gitNotes.push(`[sources] required, not read: ${unreadText(blind)}`);
+        // a claimed urgent issue is worked on with what there is; its run is judged at the end like any other
+        if (sources.all && !issue) {
+          const ep = noteInfra(s, sourcesKey);
+          // like a precheck the machine failed: a job whose next slot is far away is started again by `autopilot retry`
+          const next = job.schedule ? nextFiring(parseCron(toCron(job.schedule)), Date.now()) : null;
+          if (!ep.failed && job.schedule && !c.issue && (next === null || next - Date.now() > RETRY_FOR_MS))
+            noteBusy(s, job.id, runId);
+          throw new Stop(
+            ep.failed ? "failed" : "skipped",
+            SOURCES_UNREAD,
+            `no required source could be read (${unreadText(blind)}); no session${
+              ep.failed
+                ? `; ${ep.n} starts in a row since ${new Date(ep.first_at).toISOString().slice(0, 16).replace("T", " ")} UTC`
+                : ` (fails once this lasts ${INFRA_GRACE_MS / 3600_000} h)`
+            }`,
+          );
+        }
+      }
       // a bug run reads each issue's stack before the session: a boxed one has no network to ask Watch itself
       let issueDetail: string | null = null;
       if (job.kind === "bugfix") {
@@ -2165,12 +2440,13 @@ async function locked(
           // a claimed issue's title is public-ingest text: a run of operator/internal trust gets its id only
           issue: issue && trustedRun(rec.trust) ? { ...issue, title: issue.id } : issue,
           asks,
+          ownerAsks,
           tasks,
           contained: runProfile === "contained",
           prefetched,
           requests,
           boxed: boxing,
-          unread,
+          unread: [...new Set([...unread, ...(fetched?.said.unread ?? []).map((u) => u.id)])],
           issueDetail,
           issuesGiven: claimed.size + prep.given.length > 0,
           issueWithheld: job.kind === "bugfix" && trustedRun(rec.trust),
@@ -2195,7 +2471,7 @@ async function locked(
         }
       }
       // kept now: a later fix or rebase session (gate output only) cannot swap the list
-      if (Object.keys(job.effects).length) requested = readEffects(tree.dir);
+      if (Object.keys(job.effects).length) requested = readEffects(tree.dir, job);
       // a boxed blog run's images: the runner makes them from the work session's brief, before the gate (blog.md 10)
       if (boxing && job.kind === "blog" && s.blogImageCommand && !interrupt.aborted)
         gitNotes.push(...(await timed("images", () => runnerImages(readBriefs(tree.dir)))));
@@ -2900,9 +3176,23 @@ async function locked(
       error instanceof Stop
         ? error
         : new Stop("failed", "runner_error", error instanceof Error ? error.message : String(error));
-    if (stop.status === "ok" && !interrupt.aborted)
-      stop =
-        (await ownCheck().catch((e) => new Stop("failed", "check_failed", `the check could not run: ${e}`))) ?? stop;
+    // a session that ran without a required source and changed nothing has not shown there was nothing to do
+    if (stop.status === "ok" && NOTHING_DONE.has(stop.outcome) && blind.length && !interrupt.aborted) {
+      stop = new Stop(
+        "failed",
+        SOURCES_UNREAD,
+        `required source(s) not read: ${unreadText(blind)}; the run changed nothing (${stop.outcome}), which is no result without them`,
+      );
+      output = `${output}\n[runner] ${stop.message}`;
+    }
+    // a run that asked for effects is checked after they were carried out (below): a boxed session's work on another
+    // service exists only then, and effects need a run that ended ok
+    if (stop.status === "ok" && !interrupt.aborted) {
+      if (requested !== null && job.merge === "none" && !job.deploy && job.verify) checkAfterEffects = true;
+      else
+        stop =
+          (await ownCheck().catch((e) => new Stop("failed", "check_failed", `the check could not run: ${e}`))) ?? stop;
+    }
     // The product's release refused the unmerged change: if the base branch alone is red (another change broke it),
     // this run is parked and resumed once the base is green, and the failure names what landed since its base.
     // A boxed run's own gate found it already (`RedInBox`): parked the same way.
@@ -3102,6 +3392,18 @@ async function locked(
       rec.outcome = "effects_refused";
     }
   }
+  // the job's own check, after the effects it had to wait for: it decides like one before them (`check_failed`)
+  if (checkAfterEffects && rec.status === "ok") {
+    // stopped before its check could run: not done as far as anyone knows, and safe to start again (exit 75)
+    const undone = interrupt.aborted
+      ? new Stop("failed", "check_failed", "exit 75 (the run was stopped before its own check ran)")
+      : await ownCheck().catch((e) => new Stop("failed", "check_failed", `the check could not run: ${e}`));
+    if (undone) {
+      rec.status = undone.status;
+      rec.outcome = undone.outcome;
+      rec.detail = undone.message.slice(0, 500);
+    }
+  }
   if (settles?.raw && settled && !interrupt.aborted)
     gitNotes.push(
       ...(await settleReports(settles).catch((e) => [
@@ -3151,7 +3453,11 @@ async function locked(
   }
   async function effectsOf(): Promise<string[]> {
     const canaries = canaryValues(s.security.canaryFiles);
-    const checked = checkRequests(requested, job, { canaries: canaries.values, canaryMissing: canaries.missing });
+    const checked = checkRequests(requested, job, {
+      canaries: canaries.values,
+      canaryMissing: canaries.missing,
+      listingHosts: s.listingHosts,
+    });
     logRefused(checked.refused, job, { stateDir: s.stateDir, product: s.product, runId });
     const lines = checked.refused.map((r) => `[effects] decision deny: ${r}`);
     if (checked.attack) {
@@ -3622,6 +3928,11 @@ export async function mergeDecision(
   head = "HEAD",
   review?: Reviewer,
   prUrl = "",
+  /**
+   * `protectedPaths`: the whole protected list of a change in ANOTHER repository than the product's (`autopilot decide
+   * --dir`): the default list describes a product repository, so that repository brings its own.
+   */
+  o: { protectedPaths?: readonly string[] } = {},
 ): Promise<MergeDecision> {
   // the session could move `origin/<base>` (a forged base hides the change from the diff): fetch it now, the
   // decision compares against the base the forge holds; no base, no decision (fail closed)
@@ -3671,7 +3982,8 @@ export async function mergeDecision(
     diff: patch.stdout,
     // a run fed by outsiders' text always gets the default list too; a job's own globs only add to it
     protectedPaths:
-      profile === "operator" ? job.protectedPaths : [...new Set([...DEFAULT_PROTECTED_PATHS, ...job.protectedPaths])],
+      (profile !== "operator" && o.protectedPaths) ||
+      (profile === "operator" ? job.protectedPaths : [...new Set([...DEFAULT_PROTECTED_PATHS, ...job.protectedPaths])]),
     canaries: canaries.values,
     canaryMissing: canaries.missing,
     flagged,

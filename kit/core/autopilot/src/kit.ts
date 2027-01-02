@@ -1,6 +1,7 @@
 import { gateClass, kitCommandPath } from "../../gates/src/pin.ts";
 import { briefedReports, type GivenReport } from "./feedback-settle.ts";
-import { briefingText, trustedRun } from "./trust/briefing.ts";
+import { type Unread, WHOLE_BRIEFING } from "./sources.ts";
+import { briefingText, quotedData, trustedRun } from "./trust/briefing.ts";
 import { briefingIssueIds } from "./trust/issue-scope.ts";
 import type { Exec, Settings } from "./types.ts";
 import { shell, shellQuote, tail } from "./util.ts";
@@ -86,7 +87,17 @@ export async function briefingOf(
   cwd: string,
   job: string,
   trust?: string,
-): Promise<{ text: string; ids: string[]; reports: GivenReport[]; unread: string[] }> {
+): Promise<{
+  text: string;
+  ids: string[];
+  reports: GivenReport[];
+  unread: string[];
+  unreadWhy: Unread[];
+  /** providers the product does not have (not configured, not installed) */
+  absent: string[];
+  /** strangers' public text of the briefing (`quotedData`): for the data section of a boxed session only */
+  quoted: string | null;
+}> {
   const r = await kit(s, exec, cwd, `context --job ${job}`, 120);
   // the reason is the CLI's output tail: never text for an operator/internal run
   if (r.code !== 0)
@@ -96,7 +107,10 @@ export async function briefingOf(
         : `(briefing unavailable: ${r.reason || `exit ${r.code}`})`,
       ids: [],
       reports: [],
-      unread: ["the whole briefing"],
+      unread: [WHOLE_BRIEFING],
+      unreadWhy: [{ id: WHOLE_BRIEFING, reason: `exit ${r.code}` }],
+      absent: [],
+      quoted: null,
     };
   const text = briefingText(r.data, trust);
   return {
@@ -106,15 +120,34 @@ export async function briefingOf(
       ? []
       : briefedReports(r.data).filter((x) => text.slice(0, BRIEFING_CHARS).includes(x.id)),
     unread: unreadSources(r.data),
+    unreadWhy: unreadReasons(r.data),
+    absent: absentSources(r.data),
+    // strangers' public text (store reviews): never in the briefing; the runner gives it to a boxed session as data
+    quoted: quotedData(r.data, trust),
   };
 }
 
 /** Provider ids of the briefing that exist for this product but gave nothing (an error, a timeout, a refused login). */
 export function unreadSources(data: Record<string, unknown>): string[] {
+  return unreadReasons(data).map((u) => u.id);
+}
+
+const ABSENT = /not configured|not installed/;
+
+/** The same sources with the reason each provider gave (the Kit's own words: `watch answered HTTP 503`). */
+export function unreadReasons(data: Record<string, unknown>): Unread[] {
   const providers = (data.providers ?? {}) as Record<string, { available?: boolean; reason?: string } | null>;
   return Object.entries(providers)
     .filter(([id, p]) => /^[A-Za-z0-9_.-]{1,60}$/.test(id) && p?.available === false)
-    .filter(([, p]) => !/not configured|not installed/.test(p?.reason ?? ""))
+    .filter(([, p]) => !ABSENT.test(p?.reason ?? ""))
+    .map(([id, p]) => ({ id, reason: typeof p?.reason === "string" ? p.reason : "" }));
+}
+
+/** Providers that exist in the Kit but not for this product (service not configured, module not installed). */
+export function absentSources(data: Record<string, unknown>): string[] {
+  const providers = (data.providers ?? {}) as Record<string, { available?: boolean; reason?: string } | null>;
+  return Object.entries(providers)
+    .filter(([, p]) => p?.available === false && ABSENT.test(p?.reason ?? ""))
     .map(([id]) => id);
 }
 

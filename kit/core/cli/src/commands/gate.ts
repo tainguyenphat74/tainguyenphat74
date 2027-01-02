@@ -1,6 +1,6 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { cpus, tmpdir } from "node:os";
-import { join, relative } from "node:path";
+import { basename, join, relative } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { GateStep } from "../../../config/src/index.ts";
 import { touches } from "../../../gates/src/cache.ts";
@@ -22,6 +22,7 @@ import {
   recordPass,
   recordPasses,
   runGate,
+  sha256,
   skippedRequired,
   stopSteps,
   unproven,
@@ -44,6 +45,7 @@ import {
   wantsStatus,
 } from "../forge/gate-status.ts";
 import type { StatusState } from "../forge/index.ts";
+import { fromPinOf, PIN_LINK } from "../from-pin.ts";
 import { frozenSdkMessage, frozenSdks } from "../frozen-sdk-lint.ts";
 import { tryReadJson } from "../fsx.ts";
 import { git } from "../git.ts";
@@ -52,7 +54,7 @@ import { installedServiceModule, moduleDir } from "../kitsource.ts";
 import { lockfileDrift } from "../lockfile.ts";
 import { findRoot, loadManifest, type Manifest } from "../manifest.ts";
 import { hasPinnedPackages, installPinnedWorkspace, pinnedInstallStale } from "../pinned-bun-install.ts";
-import { proofKey, proofParts, treeHash } from "../proof.ts";
+import { proofKey, proofParts, shareProof, treeHash } from "../proof.ts";
 import { EXIT, fail, KitError, ok, type Result } from "../result.ts";
 import { fixedSecurityTxt, fixedSecurityTxtMessage } from "../security-txt-lint.ts";
 import { syncBlockers, syncBlockersMessage } from "../sync-blockers.ts";
@@ -150,6 +152,25 @@ function resolveStep(
   if (unknown.size)
     resolved.invalid = `unknown package {${[...unknown].join("}, {")}}: not mapped in .kit/manifest.json`;
   return resolved;
+}
+
+/**
+ * Inputs of a step in a product that takes modules from the pin (`kit.fromPin`): such a module has no files under
+ * `kit/core`, so an input that names it (`kit/core/watch/swift/**` of a pack step) also names the same folder of the
+ * pinned revision (`.kit/pin/core/watch/swift/**`). The step is then keyed by the content of those files (kit-reach.ts)
+ * and a Kit update re-runs it only when one of them changed. Exclusions (`!`) follow their glob. Pure.
+ */
+export function pinnedInputs(inputs: string[], fromPin: readonly string[]): string[] {
+  if (!fromPin.length) return inputs;
+  const out = [...inputs];
+  for (const glob of inputs) {
+    const not = glob.startsWith("!") ? "!" : "";
+    const rest = /^(?:\.\/)?kit\/core\/(.+)$/.exec(glob.slice(not.length))?.[1];
+    if (!rest || !fromPin.some((id) => rest === id || rest.startsWith(`${id}/`))) continue;
+    const pinned = `${not}${PIN_LINK}/core/${rest}`;
+    if (!out.includes(pinned)) out.push(pinned);
+  }
+  return out;
 }
 
 /**
@@ -260,8 +281,9 @@ export async function collectSteps(root: string, manifest: Manifest, gate: GateN
           from,
           {},
         );
-        // A `previous` target needs this checkout's git (history or origin) to get the live commit's tree: an
-        // offloaded gate copy has none, so the calling machine runs the step.
+        // A `previous` target needs the live commit's tree: this checkout's git has it or fetches it from origin; a
+        // build-queue copy has no origin. The calling machine runs the step unless the job's copy is known to hold
+        // that commit (`compatForJob`, decided when the gate is sent).
         if (compatHasPrevious(join(root, "compat", "compat.json"))) compat.dispatch = true;
         // The autopilot's OS sandbox has no network: the servers cannot install or start (wrangler, packages) and the
         // live release cannot be read, so the step fails there on every base. In the box it runs only outside it:
@@ -328,6 +350,10 @@ export async function collectSteps(root: string, manifest: Manifest, gate: GateN
       } else if (override.host !== undefined) step.host = override.host;
     }
   }
+  // A module taken from the pin is named in the pinned revision too (pack steps name `kit/core/<module>`)
+  const fromPin = fromPinOf(manifest);
+  if (fromPin.length)
+    for (const step of unique) if (step.inputs?.length) step.inputs = pinnedInputs(step.inputs, fromPin);
   // A step keyed by `inputs` also reads the workspace packages its package depends on (`workspace:` dependencies of
   // its directory's package.json, transitively): a change to a shared package (a contract the client imports)
   // re-runs every dependent step instead of passing them as unaffected. Added in front, so the step's own `!`
@@ -385,8 +411,7 @@ export function selectedSteps(
 }
 
 export type Coverage =
-  | { state: "success"; docsOnly: boolean }
-  | { state: "failure"; why: "incomplete" | "no-steps"; detail: string };
+  { state: "success"; docsOnly: boolean } | { state: "failure"; why: "incomplete" | "no-steps"; detail: string };
 
 /**
  * May this gate's pass be posted as `kit/gate-<gate>` success? A pass that checked nothing (no step ran or hit the
@@ -455,6 +480,52 @@ export function kitStepPath(root: string, rel: string, env: Record<string, strin
   return existsSync(join(root, launcher)) ? `${launcher} ${rel}` : mapped;
 }
 
+export const COMPAT_STEP = "kit:compat-replay";
+
+/**
+ * May the build-queue job of an offloaded gate run the compat replay with a `previous` target? Yes when its copy of
+ * this checkout holds the live commit: the copy carries the history of HEAD (and nothing else: no origin to fetch
+ * from), so the commit must be an ancestor of HEAD; a checkout with submodules is sent without history. Returns that
+ * commit (full sha) for the job's `$KIT_COMPAT_PREVIOUS`, so the job replays against the very commit read here; null
+ * = the calling machine runs the step as before (live release unreadable, several different commits, a commit
+ * outside HEAD's history, a shallow clone that lacks it, no offload configured, already inside a job).
+ * `revs` prints the previous targets' commits (`compat-replay.ts --previous`).
+ */
+export function compatForJob(
+  root: string,
+  env: Record<string, string | undefined>,
+  revs: () => string[] | null,
+  run: (args: string[], cwd: string) => { ok: boolean; out: string } = git,
+): string | null {
+  if (!env.KIT_GATE_OFFLOAD || !env.KIT_GATE_OFFLOAD_CHECK) return null;
+  if (env.KIT_GATE_OFFLOADED || env.RUN_HEAVY || env.BUILDQ_JOB || env.KIT_GATE_SANDBOX === "1") return null;
+  if (existsSync(join(root, ".gitmodules"))) return null;
+  const found = revs();
+  if (!found?.length || new Set(found).size !== 1) return null;
+  const rev = found[0] as string;
+  if (!/^[0-9a-f]{7,40}$/i.test(rev)) return null;
+  const full = run(["rev-parse", "-q", "--verify", `${rev}^{commit}`], root);
+  if (!full.ok || !/^[0-9a-f]{40}$/.test(full.out)) return null;
+  return run(["merge-base", "--is-ancestor", full.out, "HEAD"], root).ok ? full.out : null;
+}
+
+/** The commits of the `previous` targets as the rollout module resolves them (its own CLI: no import across modules). */
+function compatPreviousRevs(root: string, step: ResolvedStep): string[] | null {
+  const r = Bun.spawnSync(shellArgv(step.run.replace(/ compat\/compat\.json$/, " --previous compat/compat.json")), {
+    cwd: root,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "ignore",
+    timeout: 60_000,
+  });
+  if (r.exitCode !== 0) return null;
+  return r.stdout
+    .toString()
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+}
+
 export function compatHasPrevious(file: string): boolean {
   try {
     const c = JSON.parse(readFileSync(file, "utf8")) as { targets?: { previous?: unknown }[] };
@@ -488,7 +559,8 @@ export function treeKey(root: string, gate: string, tree = treeHash(root)): stri
 const FULL_COVERS_FAST = "full+covers-fast";
 
 function missingFastSteps(fast: ResolvedStep[], full: ResolvedStep[]): string[] {
-  const check = ({ from: _from, ...step }: ResolvedStep) => step;
+  // Where a step came from (gate, pack, replaced by the product) is not what it runs.
+  const check = ({ from: _from, pack: _pack, replaced: _replaced, ...step }: ResolvedStep) => step;
   const byId = new Map(full.map((step) => [step.id, check(step)]));
   return fast.filter((step) => !isDeepStrictEqual(check(step), byId.get(step.id))).map((step) => step.id);
 }
@@ -543,6 +615,20 @@ export async function offloadGate(
   json = false,
   opts: {
     complete?: boolean;
+    /**
+     * An --affected run: the id of its selection (the changed files). Its pass is recorded under a key of that
+     * selection, never under the gate's own key: only a run of every step is a pass of the whole gate (what a later
+     * plain `kit gate full`, a release and this user's other clones reuse).
+     */
+    selection?: string;
+    /** An --affected run whose change could not be read: no gate proof is looked up or recorded for it. */
+    noProof?: boolean;
+    /**
+     * Ids of every step of the gate as the caller planned it. The full gate's own proof is recorded only when each of
+     * them passed (ran or hit a cache) in the job or on the caller: an exit 0 with a step skipped or missing from the
+     * job's answer proves the steps that ran, not the gate.
+     */
+    allSteps?: string[];
     noCache?: boolean;
     /** Fast checks with matching definitions in full; only covering all of them may grant a fast proof. */
     fastProofSteps?: string[];
@@ -552,6 +638,8 @@ export async function offloadGate(
     alongside?: () => Promise<GateOutcome>;
     /** Deploy gate: the declared `outputs` of the job's steps, brought back into this checkout (`deployOffloadTemplate`). */
     backs?: string[];
+    /** Values the job's steps need from this machine (`NAME=value` in front of the kit call), e.g. the compat commit. */
+    jobEnv?: Record<string, string>;
   } = {},
 ): Promise<number | Result | null | OffloadedPart> {
   const env = offloadEnv(given);
@@ -571,9 +659,15 @@ export async function offloadGate(
   // KIT_GATE_REQUIRE_COMPLETE) and only a pass recorded under that rule is reused: a plain pass of the same tree (a
   // pre-push on a machine without the native lanes) once became a posted success.
   const proofOf = (g: string, complete: boolean) => treeKey(root, complete ? `${g}+complete` : g, tree);
-  const key = proofOf(gate, Boolean(opts.complete));
-  const proven = (g: string) => hasPass(root, proofOf(g, true)) || (!opts.complete && hasPass(root, proofOf(g, false)));
-  if (!deploy && !opts.noCache && (proven(gate) || (gate === "fast" && proven(FULL_COVERS_FAST)))) {
+  // an --affected run proves its selection only: its own key, so it never reads as a pass of every step
+  const own = opts.selection ? `${gate}+affected:${opts.selection}` : gate;
+  const keyGate = opts.complete ? `${own}+complete` : own;
+  const key = proofOf(own, Boolean(opts.complete));
+  const passed1 = (g: string) =>
+    hasPass(root, proofOf(g, true)) || (!opts.complete && hasPass(root, proofOf(g, false)));
+  // a pass of every step covers any selection of them
+  const proven = (g: string) => passed1(g) || (g === gate && own !== gate && passed1(own));
+  if (!deploy && !opts.noCache && !opts.noProof && (proven(gate) || (gate === "fast" && proven(FULL_COVERS_FAST)))) {
     const line = `kit gate ${gate}: reusing the offloaded pass of this exact tree`;
     // stdout carries only the result object under --json: the note goes to stderr there (people see `human`).
     if (json) console.error(line);
@@ -590,7 +684,10 @@ export async function offloadGate(
   const install = `if [ -f package.json ]; then ${setup}bun install --frozen-lockfile >/dev/null || exit $?; fi; `;
   const prepare = hasPinnedPackages(root) ? "KIT_GATE_PREPARE_PINNED=1 " : `${install}${checks}`;
   const backs = deploy ? (opts.backs ?? []) : [];
-  const cmd = `${deploy ? deployJobPrefix(backs, env) : ""}${prepare}KIT_GATE_OFFLOADED=1 ${strict}${leave}${kitCall}`;
+  const handed = Object.entries(opts.jobEnv ?? {})
+    .map(([k, v]) => `${k}=${quoteArg(v)} `)
+    .join("");
+  const cmd = `${deploy ? deployJobPrefix(backs, env) : ""}${prepare}KIT_GATE_OFFLOADED=1 ${strict}${leave}${handed}${kitCall}`;
   let line = template
     .replaceAll("{root}", quoteArg(root))
     .replaceAll("{back}", backs.map((b) => `--back ${quoteArg(b)}`).join(" "))
@@ -665,14 +762,24 @@ export async function offloadGate(
     const counts = countsOf(result?.data.counts) ?? countsInText(copied);
     return {
       callerSteps,
-      key,
+      ...(opts.noProof ? {} : { key, keyGate }),
+      passed: passed.map((step) => step.id),
       ...(fastProof ? { fastProof, fastLeft } : {}),
       ...(counts ? { counts } : {}),
       ...(early ? { early: await early } : {}),
     };
   }
-  if (!deploy) recordGateProof(root, key, gate);
-  if (fastProof && !fastLeft.length) recordGateProof(root, fastProof, FULL_COVERS_FAST);
+  // every step went to the job: the whole gate is proven when the job's answer names each one as passed
+  const whole = wholeGate(gate, opts, (id) => passed.some((step) => step.id === id));
+  if (!deploy && !opts.noProof && (gate !== "full" || opts.selection || whole))
+    recordGateProof(root, key, keyGate, gate, whole);
+  if (fastProof && !fastLeft.length)
+    recordGateProof(
+      root,
+      fastProof,
+      opts.complete ? `${FULL_COVERS_FAST}+complete` : FULL_COVERS_FAST,
+      FULL_COVERS_FAST,
+    );
   return result ?? code;
 }
 
@@ -755,7 +862,11 @@ export function deployOffloadTemplate(
 /** The caller's half of an offloaded gate: its steps, the tree proof to record when they pass, the job's counts. */
 export interface OffloadedPart {
   callerSteps: string[];
-  key: string;
+  /** Proof key of this run and the gate name it was made from; none for a run that records no proof. */
+  key?: string;
+  keyGate?: string;
+  /** Ids of the steps the job passed. */
+  passed: string[];
   fastProof?: string;
   fastLeft?: string[];
   counts?: GateCounts;
@@ -884,9 +995,37 @@ export function noteJobSummary(
   } catch {}
 }
 
-function recordGateProof(root: string, key: string, gate: string): void {
+/**
+ * Is this run a pass of the whole full gate? Never an --affected run (whatever its selection came to), and only when
+ * every planned step is named as passed (`covered`): a skipped step, or one the job's answer does not list, is not.
+ */
+function wholeGate(
+  gate: string,
+  opts: { selection?: string; noProof?: boolean; allSteps?: string[] },
+  covered: (id: string) => boolean,
+): boolean {
+  if (gate !== "full" || opts.selection || opts.noProof) return false;
+  return Boolean(opts.allSteps?.length) && (opts.allSteps ?? []).every(covered);
+}
+
+/**
+ * Record the proof `key` (made from gate name `keyGate` on the tree that was sent). `whole`: a pass of every step of
+ * the full gate, which also stands for the same tree in this user's other clones.
+ */
+function recordGateProof(root: string, key: string, keyGate: string, gate: string, whole = false): void {
   // the parts go with the record: `kit release plan` names the part that differs when a later tree has no proof
-  recordPass(root, key, { step: `gate-proof:${gate}`, gate, seconds: 0, proof: proofParts(root, gate) });
+  const parts = { ...proofParts(root, gate), gate: keyGate };
+  // the tree as it is now must still be the one that was gated: a file edited while the job ran is not proven
+  if (proofKey(parts) !== key) {
+    console.error(`kit gate ${gate}: the tree changed while the gate ran: its pass is not recorded`);
+    return;
+  }
+  recordPass(root, key, { step: `gate-proof:${gate}`, gate, seconds: 0, proof: parts });
+  // a complete full pass of the tree as it is now also stands for the same tree in another clone of this user
+  // (`kit release run` in the release checkout): kept in the user's proof store under the same key. Only a run of
+  // every step (`whole`): an --affected pass is recorded under the key of its selection (`offloadGate`), which is
+  // never the gate's own key, so neither this checkout nor another clone reads it as the whole gate.
+  if (whole && keyGate === "full+complete") shareProof(key, parts);
 }
 
 const capsOf = (step: ResolvedStep): string[] =>
@@ -1106,11 +1245,33 @@ export function outsideSandbox(steps: ResolvedStep[], env: Record<string, string
   );
 }
 
+/**
+ * The build-file slot (KIT_BUILD_SLOT) of a gate that runs in a warm checkout of the build queue
+ * (`<repo>-pool<k>-<hash>`), else null. Two gates of one product run at the same time in two such checkouts of one
+ * Mac; without a slot both archive into the one Xcode folder the product has there, and one of them fails. The pool
+ * is small and its checkouts stay, so the builds stay warm and the folders few. A slot already set is kept. Never the
+ * deploy gate: the release steps after it, in other jobs, read the product's own folder.
+ */
+export function poolBuildSlot(
+  root: string,
+  gate: string,
+  env: Record<string, string | undefined> = process.env,
+): string | null {
+  if (gate === "deploy" || !env.BUILDQ_JOB || env.KIT_BUILD_SLOT) return null;
+  const k = /-pool(\d+)-[0-9a-f]+$/.exec(basename(root))?.[1];
+  return k ? `pool${k}` : null;
+}
+
 /** `kit gate fast|full|deploy|extended`. */
 export async function gate(ctx: Ctx): Promise<Result> {
   const name = ctx.args.positionals[0] as GateName;
   if (!GATES.includes(name)) throw new KitError("usage: kit gate fast|full|deploy|extended");
   const root = findRoot(ctx.args);
+  const slot = poolBuildSlot(root, name);
+  if (slot) {
+    process.env.KIT_BUILD_SLOT = slot;
+    process.env.KIT_ISOLATE_SPM_CHECKOUTS ??= "1"; // the Xcode package clones go into the slot too
+  }
   if (
     process.env.KIT_GATE_OFFLOADED === "1" &&
     process.env.KIT_GATE_PREPARE_PINNED === "1" &&
@@ -1285,10 +1446,21 @@ export async function gate(ctx: Ctx): Promise<Result> {
   // A posted verdict (or the build-queue job of one) must cover the change: no "passed" with no step run for a code
   // change, no "passed, incomplete" (see `coverage`).
   const requireComplete = Boolean(statusSha) || process.env.KIT_GATE_REQUIRE_COMPLETE === "1";
+  // ... and no pass with steps dropped for a caller that does not exist: a gate that must be complete (a release's
+  // own gate) started inside somebody's build-queue job is nobody's offloaded half.
+  if (requireComplete && foreign.length && !process.env.KIT_GATE_OFFLOADED) {
+    const why = `gate ${name} incomplete: not run inside a build-queue job: ${foreign.join(", ")}`;
+    const status = await publish("failure", why);
+    return fail(why, EXIT.checks, { gate: name, ok: false, ...(status ? { status } : {}) }, [`kit gate ${name}`]);
+  }
   const affectedOnly = (name === "fast" || ctx.args.flags.affected === true) && ctx.args.flags.all !== true;
   const base = str(ctx.args, "base");
   const changed = affectedOnly ? changedFiles(root, base) : null;
   const noSelectedSteps = selectedSteps(steps, changed, root, changed ? listFiles(root) : []).length === 0;
+  // A full gate narrowed to the change (`--affected` with a known change): its pass is one of that selection only.
+  const selection = name === "full" && changed !== null ? sha256(changed.join("\0")).slice(0, 16) : undefined;
+  // ... and of nothing at all when the change could not be read (the job may read it differently)
+  const noProof = name === "full" && affectedOnly && changed === null;
   // Decided before anything runs or offloads: an --affected run whose change no step's inputs cover.
   if (requireComplete && !leftToCaller.length && noSelectedSteps) {
     const files = changed ?? changedFiles(root, base);
@@ -1339,8 +1511,19 @@ export async function gate(ctx: Ctx): Promise<Result> {
           },
         }),
   });
+  // The compat replay with a `previous` target goes with the job when the job's copy holds the live commit.
+  const jobEnv: Record<string, string> = {};
+  const compat = steps.find((step) => step.id === COMPAT_STEP && step.dispatch === true);
+  if (compat && !leftToCaller.length) {
+    const sha = compatForJob(root, offloadEnv(process.env), () => compatPreviousRevs(root, compat));
+    if (sha) {
+      steps = steps.map((step) => (step === compat ? { ...step, dispatch: false } : step));
+      jobEnv.KIT_COMPAT_PREVIOUS = sha;
+    }
+  }
   // An offloaded gate: the job runs what this machine has not proven yet; the caller's own steps (build-queue
   // clients, cache hits, builds re-run for their outputs) that wait for no job step run beside it, the rest after it.
+  const planned = steps.map((step) => step.id);
   const caller = [
     ...new Set([...callerSteps(steps, host.caps, Boolean(remote)), ...(name === "deploy" ? deployHere(steps) : [])]),
   ];
@@ -1355,8 +1538,12 @@ export async function gate(ctx: Ctx): Promise<Result> {
       ? null
       : await offloadGate(root, name, process.env, leave, ctx.json, {
           complete: requireComplete,
+          ...(selection ? { selection } : {}),
+          ...(noProof ? { noProof } : {}),
+          allSteps: planned,
           noCache: !useCache,
           fastProofSteps,
+          ...(Object.keys(jobEnv).length ? { jobEnv } : {}),
           jobKeys: new Map(
             jobSteps.flatMap((step) => {
               const key = passKey(keyOptions, step);
@@ -1480,7 +1667,7 @@ export async function gate(ctx: Ctx): Promise<Result> {
         counts.ok + counts.cached ? changed : (changed ?? changedFiles(root, base)),
         // the job's part counts only when it proved a step (or its counts are unknown): two halves that each left the
         // work to the other are no pass
-        (Boolean(proof) && (!queued || queued.ok + queued.cached > 0)) || leftToCaller.length > 0,
+        (Boolean(offloaded) && (!queued || queued.ok + queued.cached > 0)) || leftToCaller.length > 0,
       )
     : undefined;
   if (judged?.state === "failure") {
@@ -1489,8 +1676,6 @@ export async function gate(ctx: Ctx): Promise<Result> {
     return fail(`${head}: ${judged.detail}`, EXIT.checks, { ...data, ...(status ? { status } : {}) }, [], summary);
   }
   const docs = judged?.state === "success" && judged.docsOnly;
-  // The offloaded part passed and the caller's own steps too: the whole tree is proven (pre-push reuses it).
-  if (proof) recordGateProof(root, proof, name);
   // --strict (releases): steps this machine could not run are a failed check, not a pass. With --platform only the
   // released packs' steps and the product's own count; the other packs' skipped steps stay reported as incomplete.
   const blocking = ctx.args.flags.strict === true ? unproven(steps, outcome.results, platforms) : [];
@@ -1505,13 +1690,26 @@ export async function gate(ctx: Ctx): Promise<Result> {
       summary,
     );
   }
+  // The offloaded part passed and the caller's own steps too (pre-push reuses it). The whole gate's own proof only
+  // when every planned step passed in the job or here; recorded after the --strict check, never before it.
+  if (proof && offloaded && typeof offloaded === "object" && "passed" in offloaded) {
+    const here = new Set(outcome.results.filter((r) => r.status === "ok" || r.status === "cached").map((r) => r.id));
+    const job = new Set(offloaded.passed);
+    const whole = wholeGate(name, { selection, noProof, allSteps: planned }, (id) => job.has(id) || here.has(id));
+    if (name !== "full" || selection || whole) recordGateProof(root, proof, offloaded.keyGate ?? name, name, whole);
+  }
   if (
     offloaded?.fastProof &&
     offloaded.fastLeft?.every((id) =>
       outcome.results.some((step) => step.id === id && (step.status === "ok" || step.status === "cached")),
     )
   )
-    recordGateProof(root, offloaded.fastProof, FULL_COVERS_FAST);
+    recordGateProof(
+      root,
+      offloaded.fastProof,
+      requireComplete ? `${FULL_COVERS_FAST}+complete` : FULL_COVERS_FAST,
+      FULL_COVERS_FAST,
+    );
   const said = summary
     .replace(/^gate \w+: /, `gate ${name} `)
     .replace(/^(gate \w+ passed)/, docs ? "$1, docs-only" : "$1");

@@ -1,11 +1,12 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { formatterSkips } from "./formatter-ignore.ts";
 import { hashFile, readJson } from "./fsx.ts";
 import { git } from "./git.ts";
-import { type Kit, SKILLS } from "./kitsource.ts";
+import { type Kit, moduleFiles, SKILLS } from "./kitsource.ts";
 import { packsDir } from "./lanes.ts";
 import { type ManagedItem, syncManaged } from "./managed.ts";
-import { type FileState, fileState, type Manifest } from "./manifest.ts";
+import { type FileState, fileState, type Manifest, sameLayoutFree } from "./manifest.ts";
 import { type Change, NOTES_DIR, noteVersions, readReleaseNotes } from "./release-notes.ts";
 import { KitError } from "./result.ts";
 import { compareVersions, versionsBetween } from "./semver.ts";
@@ -52,6 +53,8 @@ function planFile(
   path: string,
   installed?: string,
   target?: { hash: string; abs: string },
+  /** the Kit's full file at this path when the target is a stub of it (thin vendoring) */
+  real?: string,
 ) {
   const base = { path, module, hash: target?.hash ?? null, source: target?.abs ?? null };
   const current = hashFile(join(root, path));
@@ -67,6 +70,24 @@ function planFile(
     } as PlannedFile;
   }
   const local = fileState(root, path, installed);
+  // a formatter ran over the Kit's file (layout only): put the Kit's bytes back, nothing for an agent. A full copy
+  // behind a stub always (the stub is format-stable); any other file only where the product's formatter skips it
+  const mine = join(root, path);
+  const layoutOnly = () =>
+    (!!real && sameLayoutFree(mine, real)) ||
+    (formatterSkips(root, path) && sameLayoutFree(mine, (target as { abs: string }).abs));
+  if (local === "customized" && target && current !== target.hash && layoutOnly()) {
+    const upstream = target.hash === installed ? "unchanged" : "changed";
+    return { ...base, local: "pristine", upstream, action: "replace" } as PlannedFile;
+  }
+  // a re-wrapped command stub counts as pristine: its bytes still have to become the target's
+  if (local === "pristine" && target && current !== installed && current !== target.hash)
+    return {
+      ...base,
+      local,
+      upstream: target.hash === installed ? "unchanged" : "changed",
+      action: "replace",
+    } as PlannedFile;
   if (!target) {
     const action = local === "pristine" ? "remove" : local === "customized" ? "agent" : "none";
     return { ...base, local, upstream: "removed", action } as PlannedFile;
@@ -90,8 +111,16 @@ function planFiles(root: string, manifest: Manifest, kit: Kit, modules: string[]
     if (kit.modules.includes(id))
       for (const file of vendoredFiles(kit, id, manifest.kit.vendor, uses, manifest.kit.fromPin))
         upstream.set(file.rel, { hash: hashFile(file.abs) ?? "", abs: file.abs });
-    for (const path of [...new Set([...Object.keys(installed), ...upstream.keys()])].sort())
-      files.push(planFile(root, id, path, installed[path], upstream.get(path)));
+    // thin vendoring: the full file behind a stub, so a full copy a formatter re-wrapped is not read as customized
+    const real = new Map<string, string>(
+      manifest.kit.vendor === "sdk" && kit.modules.includes(id) ? moduleFiles(kit, id).map((f) => [f.rel, f.abs]) : [],
+    );
+    for (const path of [...new Set([...Object.keys(installed), ...upstream.keys()])].sort()) {
+      const target = upstream.get(path);
+      files.push(
+        planFile(root, id, path, installed[path], target, real.get(path) !== target?.abs ? real.get(path) : undefined),
+      );
+    }
   }
   return files;
 }
@@ -109,6 +138,25 @@ function patchNoteScope(change: Change): Change {
     ...change,
     modules: service && change.modules.length === 0 ? [service] : change.modules.map((id) => id.replace(/^core\//, "")),
   };
+}
+
+/**
+ * A `platform` note that names no pack and no module describes the Kit's own services or host tools (their notes were
+ * written in that shape). A product holds no scaffold of it: it is work only for a repository that deploys the named
+ * service (`services/<id>` in its intent or verify lines, installed as module `<id>-server`) and for the platform
+ * repository, which installs the host side. Everywhere else the note stayed "pending" for good, in every product.
+ * A breaking note or one that touches db, env or secrets is never dropped this way.
+ */
+export function appliesNowhere(
+  change: Pick<Change, "class" | "modules" | "platforms" | "intent" | "verify" | "touches" | "breaking" | "optIn">,
+  manifest: Manifest,
+): boolean {
+  if (change.class !== "platform" || change.platforms?.length || change.modules?.length) return false;
+  if (change.breaking || Object.values(change.touches ?? {}).some(Boolean)) return false;
+  if (manifest.kind === "platform") return false;
+  const text = `${change.intent ?? ""} ${(change.verify ?? []).join(" ")}`;
+  const services = [...text.matchAll(/\bservices\/([a-z0-9][a-z0-9-]*)/g)].map((m) => m[1] as string);
+  return !services.some((id) => manifest.modules[`${id}-server`] || manifest.modules[id]);
 }
 
 function classify(
@@ -155,6 +203,11 @@ function classify(
       !Object.values(change.touches).some(Boolean)
     )
       return ["optional", "opt-in feature: apply the intent only if requested"];
+    if (appliesNowhere(change, manifest))
+      return [
+        "not-applicable",
+        "names no pack or module: a Kit service or host change, nothing of it is installed here",
+      ];
     return ["agent", "scaffold code is never synced; apply the intent where it makes sense"];
   };
   const [action, note] = decide();

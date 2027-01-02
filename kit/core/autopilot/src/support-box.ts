@@ -1,8 +1,8 @@
 // Boxed support (standard `security.md` rule 16; decision-layer contract §7 `reply`). A support run reads outsiders'
 // mail and reports. In the OS box it holds no credential, so the runner does what needs one:
 // - before the sessions it reads the waiting reports with its own access (`prefetch`), screens every inbound message
-//   of each thread (not only the first), moves a flagged one to `needs_info` for a person and keeps an unscreened one
-//   waiting; what is left goes to the sessions as data;
+//   of each thread (not only the first), moves a flagged one to `needs_info` (the guard's hold: only the quarantine
+//   reader opens it, `quarantine.ts`) and keeps an unscreened one waiting; what is left goes to the sessions as data;
 // - each report gets its OWN boxed session (another user's text never shares a context with it) and the report as
 //   data in the prompt; the session answers by writing `.autopilot/effects.json`;
 // - after that session the runner checks every effect against that report only (`checkEffects`) and carries out the
@@ -105,7 +105,7 @@ type Screen = (text: string) => Promise<{ flagged: boolean; labels: string[]; un
 /**
  * The waiting reports of the app, each with its thread (the report and its newest mails, bounded), screened message by
  * message. `waiting` decides which reports a person still needs to answer (the precheck's rule). Flagged: moved to
- * `needs_info` with the guard's note (never to a session); unscreened: left waiting (screened again next run).
+ * `needs_info` with the guard's note (never to one of these sessions); unscreened: left waiting (screened again next run).
  * `cursor`: the last report the previous run read; this run starts after it (oldest first, wrapping), so reports that
  * stay held at the front never starve the rest. `last`: the cursor for the next run.
  */
@@ -118,6 +118,10 @@ export async function prefetch(
     cursor?: string | null;
     /** the capture fields a report lacks (`missingContext` of the feedback module, loaded by the caller) */
     missing?: (report: Record<string, unknown>) => string[];
+    /** held by the guard or settled by a quarantine decision (`isHeld` of the feedback module): never read here */
+    held?: (report: Record<string, unknown>) => boolean;
+    /** the quarantine is on: a flagged restatement of a held report is closed instead of being held again */
+    closeRestated?: boolean;
   } = {},
 ): Promise<{ items: SupportItem[]; moved: string[]; held: string[]; last: string | null }> {
   const items: SupportItem[] = [];
@@ -150,6 +154,12 @@ export async function prefetch(
     // the report may have changed since the list (answered, closed): only a report still waiting goes on
     if (!waiting(rep)) {
       last = r.id;
+      continue;
+    }
+    // held already (a `needs_info` older than 48 h reads as waiting): the quarantine owns it, nothing moves it again
+    if (opts.held?.(rep)) {
+      last = r.id;
+      read -= 1; // not one of this run's threads: holds in front never use up the ordinary reports' allowance
       continue;
     }
     const text = (v: unknown) => (typeof v === "string" ? v : "").slice(0, MAX_TEXT);
@@ -193,8 +203,14 @@ export async function prefetch(
     while (kept.length > 1 && total > MAX_THREAD_BYTES) total -= size(kept.shift() as SupportItem["messages"][number]);
     const omitted = mails.length - kept.length;
     if (labels.length) {
-      const note = `guard: possible prompt injection (${labels.join(", ")}); for a person`;
-      const ok = await admin.setStatus(r.id, "needs_info", note, { status: rep.status }).then(
+      // the restatement of a held report that a screen flags is closed: never held and read a second time (no loop)
+      const derived =
+        !!opts.closeRestated &&
+        String((rep.diagnostics as Record<string, unknown> | undefined)?.ref ?? "").startsWith("quarantine:");
+      const note = derived
+        ? "quarantine: restatement flagged; closed"
+        : `guard: possible prompt injection (${labels.join(", ")}); held for the quarantine reader`;
+      const ok = await admin.setStatus(r.id, derived ? "wont_fix" : "needs_info", note, { status: rep.status }).then(
         () => true,
         () => false,
       );
@@ -391,7 +407,7 @@ export { readEffects } from "./effects.ts";
  * Every link-like token of a text, judged: an http(s) URL is parsed (credentials in it, or a host that is not one of
  * the product's, refuse it); a bare `www.` name counts as a link too. The foreign hosts are returned.
  */
-function foreignLinks(text: string, own: readonly string[]): string[] {
+export function foreignLinks(text: string, own: readonly string[]): string[] {
   const out: string[] = [];
   for (const m of text.matchAll(/\b(?:https?:\/\/|www\.)[^\s<>"`]+/gi)) {
     const raw = m[0].replace(/[).,;!?'\]]+$/, "");
@@ -485,6 +501,8 @@ export function checkEffects(
       // one status per report and run: the reply's status is the report's final one (Astra review)
       else if (ok.some((e) => e.op === "status")) no("a second status");
       // asking the user is the last resort: only for one named fact the attached context and Watch do not give
+      // the hold's notes are the host's: a session cannot mark a report as held or settled by the quarantine
+      else if (/^\s*(guard|quarantine)\s*:/i.test(note)) no("a note may not start with guard: or quarantine:");
       else if (status === "needs_info" && !missingField(note))
         no("needs_info without `missing: <field>` (read the attached context first; name the one missing fact)");
       else ok.push({ op: "status", status, note });

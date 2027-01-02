@@ -99,6 +99,7 @@ export interface Sys {
     opts?: { cwd?: string; user?: string; env?: Record<string, string>; quiet?: boolean; capture?: boolean },
   ): { code: number; out?: string };
   fetchOk(url: string): Promise<boolean>;
+  fetchHealth?(url: string): Promise<{ ok: boolean; kitCommit?: unknown }>;
   portBusy(host: string, port: number): Promise<boolean>;
   sleep(ms: number): Promise<void>;
   secret(): string;

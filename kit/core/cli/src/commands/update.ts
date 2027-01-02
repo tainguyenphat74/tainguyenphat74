@@ -6,6 +6,7 @@ import { companyBlock } from "../company.ts";
 import { loadConfig } from "../config.ts";
 import type { Ctx } from "../ctx.ts";
 import { kitFeedback } from "../feedback.ts";
+import { ignoreKitPacks } from "../formatter-ignore.ts";
 import {
   fromPinOf,
   PIN_LINK,
@@ -46,12 +47,14 @@ import {
   saveManifest,
 } from "../manifest.ts";
 import { heldEnv, holdingNotes, packCopy, releaseHeldEnv } from "../pack-env.ts";
-import { buildPlan, type Plan, type PlannedChange, planData } from "../plan.ts";
+import { appliesNowhere, buildPlan, type Plan, type PlannedChange, planData } from "../plan.ts";
+import type { Change } from "../release-notes.ts";
 import { actionRequired, EXIT, KitError, ok, type Result } from "../result.ts";
 import { compareVersions, isVersion, tagHoldsLine } from "../semver.ts";
 import { errorCode, kitTelemetry, sendTelemetry } from "../telemetry.ts";
 import {
   importsOf,
+  isRunStub,
   linkedFiles,
   PATH_MODULE,
   RUN_CLI,
@@ -119,7 +122,9 @@ function threeWay(ctx: Ctx, root: string, manifest: Manifest, _kit: Kit, plan: P
   for (const file of files) {
     const baseFile = baseOf(file.module, file.path);
     const base = baseFile && existsSync(baseFile) ? slashes(relative(root, baseFile)) : null;
-    out[file.path] = { ours: file.path, base, theirs: file.source ? slashes(relative(root, file.source)) : null };
+    // a stub the CLI wrote to a temp dir for this run only is no file an agent can read later
+    const kept = file.source && !isRunStub(file.source);
+    out[file.path] = { ours: file.path, base, theirs: kept ? slashes(relative(root, file.source as string)) : null };
   }
   return out;
 }
@@ -203,6 +208,7 @@ function planResult(plan: Plan, merge: Record<string, ThreeWay>, dryRun = false)
 
 /** Executes the scripted part of the plan and advances the manifest to the target version. */
 function apply(root: string, manifest: Manifest, kit: Kit, plan: Plan, merge: Record<string, ThreeWay>): Pending {
+  ignoreKitPacks(root, true); // before any Kit file under kit/packs is put back (formatter-ignore.ts)
   for (const file of plan.files) {
     if ((file.action === "replace" || file.action === "add") && file.source)
       copyFile(file.source, join(root, file.path));
@@ -305,6 +311,17 @@ function apply(root: string, manifest: Manifest, kit: Kit, plan: Plan, merge: Re
       .map(({ file, kind, id }) => ({ file, kind, id })),
   };
   const closed = new Set([...manifest.changes.applied, ...Object.keys(manifest.changes.skipped)]);
+  if (prior) {
+    // what an earlier update left open and is no work here any more: a service or host note no product acts on, and
+    // a file that now holds exactly the target's bytes (a re-wrapped stub put back)
+    const settled = new Set(
+      plan.files
+        .filter((f) => f.action !== "agent" && f.hash !== null && hashFile(join(root, f.path)) === f.hash)
+        .map((f) => f.path),
+    );
+    prior.changes = prior.changes.filter((c) => !appliesNowhere(c as unknown as Change, manifest));
+    prior.files = prior.files.filter((f) => !settled.has(f.path));
+  }
   const all = mergePending(prior, pending as unknown as PendingUpdate, closed) as unknown as Pending;
   const open = all.changes.length + all.files.length + all.managed.length;
   manifest.changes.pending = open ? (all as unknown as PendingUpdate) : undefined;
