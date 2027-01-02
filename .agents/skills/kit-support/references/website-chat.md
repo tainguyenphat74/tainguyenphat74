@@ -24,5 +24,9 @@ Rule: `support.md` rule 13. Module: `kit/core/support-chat/README.md`. Websites 
 Discord support server: the same responder answers posts in the product's own Discord server as the product's bot
 (`discord.sources` in the responder config, README "Discord support server"). Enable it per guild with the forum /
 text channel ids, the bot token (env or dotenv-file key) and, for live tests, a hidden test channel + a test bot in
-`testAuthors`; check with `support-chat discord check`. Old unanswered posts: `support-chat discord backlog` (dry
+`testAuthors`; check with `support-chat discord check`. Never test from a real account in a channel members can
+see, and never with a money/refund/angry script that escalates: a visible test post reads to the owner (and to
+members) as a real customer complaint and starts an urgent money investigation. Without a hidden channel + test
+bot, prove the path with the fake model and `--dry-run`, and mark any live test conversation as test before it
+can reach the owner's decision channel. Old unanswered posts: `support-chat discord backlog` (dry
 list), then `--run`. Team members' replies keep the bot quiet in that thread; never answer as the bot by hand there.

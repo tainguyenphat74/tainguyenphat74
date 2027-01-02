@@ -73,6 +73,11 @@
           "type": "string",
           "minLength": 1
         },
+        "bundleUrl": {
+          "description": "Copied from the kit's kit.json when it offers the update bundle as a download (kit update --fetch); absent otherwise (nothing is downloaded).",
+          "type": "string",
+          "minLength": 1
+        },
         "updateCheck": {
           "description": "false: the owner turned the update check off (kit update --update-check off); kept across updates.",
           "const": false

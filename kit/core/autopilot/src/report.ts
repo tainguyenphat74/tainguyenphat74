@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -5,6 +6,7 @@ import { causeOf, saidWords } from "../../cli/src/release/reason.ts";
 import { cap, deliver as deliverTo, type ReportIo, reportMail } from "../../config/src/report.ts";
 import { advisorCalls, advisorSummary } from "./advisor.ts";
 import { environmental, waitsForOwner } from "./asks.ts";
+import { hostSetting } from "./keywords.ts";
 import { Ledger, type ReportRow } from "./ledger.ts";
 import { digestLines as quarantineLines } from "./quarantine.ts";
 import { digestLines } from "./security/state.ts";
@@ -638,6 +640,22 @@ export function speedLine(ledger: Ledger, s: Settings, now: number): { text: str
   return { text, slower };
 }
 
+/**
+ * The host's own line under the weekly speed line (`KIT_SPEED_EXTRA_CMD`, e.g. how fast a build queue's feedback is
+ * answered): the first line the command prints, at most 200 characters. "" when unset or failed: never in the way.
+ */
+export function speedExtra(env: Record<string, string | undefined> = process.env): string {
+  const cmd = hostSetting("KIT_SPEED_EXTRA_CMD", env);
+  if (!cmd) return "";
+  const r = spawnSync("sh", ["-c", cmd], {
+    encoding: "utf8",
+    timeout: 10_000,
+    killSignal: "SIGKILL",
+    env: { ...process.env, ...env },
+  });
+  return r.status === 0 ? one((r.stdout ?? "").trim().split("\n")[0] ?? "", 200) : "";
+}
+
 /** The weekly speed line as its own fleet report (`autopilot report speed`), at most once in 6 days. */
 export async function speedReport(
   ledger: Ledger,
@@ -646,8 +664,9 @@ export async function speedReport(
 ): Promise<{ sent: boolean; text: string }> {
   const now = io.now ?? Date.now();
   const key = "fleet|speed";
-  const { text, slower } = speedLine(ledger, s, now);
-  if (ledger.lastReport(key, now - 6 * 86400_000)) return { sent: false, text };
+  const { text: line, slower } = speedLine(ledger, s, now);
+  if (ledger.lastReport(key, now - 6 * 86400_000)) return { sent: false, text: line };
+  const text = [line, speedExtra(io.env)].filter(Boolean).join("\n");
   const row = {
     id: `speed:${now}`,
     product: "fleet",

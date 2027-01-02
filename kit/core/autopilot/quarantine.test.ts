@@ -7,6 +7,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { screenRules } from "../feedback/src/report/screen.ts";
+import { cliAdmin } from "../feedback/src/report/triage.ts";
 import {
   act,
   audit,
@@ -429,4 +430,26 @@ test("a settle cut off between its two writes is put back into the hold by the n
   expect(calls).toEqual([
     "status cut needs_info | guard: possible prompt injection (settle interrupted); held for the quarantine reader",
   ]);
+});
+
+test("through the host CLI a note or a status names the status it was read in, so a moved report is never moved back", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fbctl-"));
+  const bin = join(dir, "feedbackctl");
+  const log = join(dir, "log");
+  // the service's answer to a lost race: exit 4, nothing written
+  writeFileSync(
+    bin,
+    `#!/bin/sh\necho "$@" >> ${log}\ncase "$*" in *moved*) exit 4;; esac\necho '{"id":"m","changed":false,"noted":true}'\n`,
+    { mode: 0o755 },
+  );
+  const admin = cliAdmin(bin);
+  expect(await admin.note("m", "needs_info", "quarantine: bug")).toBe(true);
+  await admin.setStatus("m", "wont_fix", "closed", { status: "needs_info" });
+  await expect(admin.note("moved", "needs_info", "late")).rejects.toThrow("exited with 4");
+  expect(readFileSync(log, "utf8").trim().split("\n")).toEqual([
+    "--env prod status m needs_info --note quarantine: bug --expect-status needs_info --json",
+    "--env prod status m wont_fix --note closed --expect-status needs_info",
+    "--env prod status moved needs_info --note late --expect-status needs_info --json",
+  ]);
+  rmSync(dir, { recursive: true, force: true });
 });

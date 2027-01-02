@@ -50,7 +50,10 @@ not slow. So every unit of work has a visible age, a budget and a named owner wh
    at-once message, and the item stays on the Hub until it is settled. An item is never silent: every card on the Hub
    shows its open items' age and SLA state, items past their budget are a card reason, and the `sla` check-in turns red
    when a breached item has waited 1 h for its escalation. A person or agent who owns an item says so with `kit-sla
-   ack <id> "<who>: <why>"` (24 h at most); there is no permanent silence. An unowned watch issue (no work state)
+   ack <id> "<who>: <why>"` (24 h at most); there is no permanent silence. An item that waits for a person's decision,
+   or that a live lane works on past its budget, gets an owner and a date instead: `kit-sla due <id> <YYYY-MM-DD>
+   "owner: <question>"` (one digest line, 14 days at most) or `"<lane>: <what>"` (2 days at most), moved twice at most;
+   it is late again at the end of that day. An unowned watch issue (no work state)
    gets its owner after 2 h: `kit-sla` wakes that product's bugfix job (a due retry of its `kind: bugfix` job), whose
    precheck names the issue and whose run claims, fixes and resolves it; every product's issues have this one owner.
    An issue that job cannot settle (its run ended without a change) or that has no such job, and an agent's PR untouched

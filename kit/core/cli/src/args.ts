@@ -72,11 +72,15 @@ export const COMMANDS: CommandSpec[] = [
   {
     name: "update",
     usage:
-      "kit update --plan | --apply-pristine | --check | --set-upstream <url|path> | --update-check off|on | --done <id> | --skip <id> --reason <text> [--to <version>] [--vendor sdk|full] [--from-pin <modules>|none]",
+      "kit update --plan | --apply-pristine | --fetch | --check | --set-upstream <url|path> | --update-check off|on | --done <id> | --skip <id> --reason <text> [--to <version>] [--vendor sdk|full] [--from-pin <modules>|none]",
     summary: "Plan or apply a kit update; record agent-applied or skipped changes",
     options: [
       flag("--plan", "List releases, changes and file classes without writing"),
       flag("--apply-pristine", "Replace pristine core files and managed blocks, advance the manifest"),
+      flag(
+        "--fetch",
+        "Download the newer update bundle with the licence key (kit.bundleUrl of the manifest; unset = off); --plan does it first. A failure keeps the old file, exit 0",
+      ),
       flag(
         "--check",
         "Ask the latest-release URL of the manifest (kit.latestReleaseUrl; unset = off) for a newer version: one GET, silent when up to date or unreachable",
@@ -86,7 +90,10 @@ export const COMMANDS: CommandSpec[] = [
         "--set-upstream",
         "Record where this repo fetches kit updates from (git URL, path or bundle file); nothing else changes",
       ),
-      opt("--update-check", "off: --check and doctor never ask the latest-release URL, kept across updates; on: undo"),
+      opt(
+        "--update-check",
+        "off: --check, --fetch and doctor never ask the latest-release URL and nothing is downloaded, kept across updates; on: undo",
+      ),
       opt(
         "--vendor",
         "sdk: thin vendoring (runner, CLI, Kit docs and skills from the pinned revision; copies removed; gates, rollout and SDKs stay); full: undo. With --plan/--apply-pristine; at the installed commit add --to <commit>",

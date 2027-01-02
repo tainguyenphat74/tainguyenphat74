@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pairs, str } from "../args.ts";
+import { kitBundleUrl } from "../bundle-fetch.ts";
 import type { Ctx } from "../ctx.ts";
 import { kitFeedback } from "../feedback.ts";
 import { copyFile, isEmptyDir, tryReadJson, writeText } from "../fsx.ts";
@@ -63,6 +64,7 @@ export function productFromFlags(ctx: Ctx, id: string): ProductInfo {
 export function newManifest(ctx: Ctx, kit: Kit, product: ProductInfo, kind: "product" | "platform"): Manifest {
   const license = kitLicense(kit.root);
   const latestReleaseUrl = kitLatestReleaseUrl(kit.root);
+  const bundleUrl = kitBundleUrl(kit.root);
   const feedback = kitFeedback(kit.root);
   const includedToolKeys = kitIncludedToolKeys(kit.root);
   const telemetry = kitTelemetry(kit.root);
@@ -78,6 +80,7 @@ export function newManifest(ctx: Ctx, kit: Kit, product: ProductInfo, kind: "pro
       commit: kit.commit,
       ...(license ? { license } : {}),
       ...(latestReleaseUrl ? { latestReleaseUrl } : {}),
+      ...(bundleUrl ? { bundleUrl } : {}),
       ...(feedback ? { feedback } : {}),
       ...(includedToolKeys ? { includedToolKeys } : {}),
       ...(telemetry ? { telemetry } : {}),
