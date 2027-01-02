@@ -90,8 +90,9 @@ kit (`kit/services/feedback/README.md` in a platform that installed it).
    two failed reads or in a flood (both counted in the digest line); replies are English; a report only the
    bug/feature briefing flags (`withheld` there) is not held until a precheck or an intake moves it; a read done in
    `shadow` does not count once the lever is `on` (the report is read again); a record that cannot be read gives
-   no further session (the report stays held and kit-sla's budget names it); the settled note takes two writes (the
-   service notes a status change only): a run that dies between them leaves the report `in_progress` with
+   no further session (the report stays held and kit-sla's budget names it); the settled note is
+   written only while the report still has the status that was read (a person who moved it wins); a service too old
+   to note in place takes two such writes: a run that dies between them leaves the report `in_progress` with
    `quarantine: read`, and the next run puts it back into the hold.
    Why: support text pasted into prompts and reports leaked personal data and could steer an agent.
 

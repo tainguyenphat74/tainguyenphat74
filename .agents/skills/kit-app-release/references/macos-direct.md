@@ -11,6 +11,14 @@ Apple's notary service, the signing tools and the update framework (Sparkle by d
   id (2026-11) let scripts quit or replace the owner's installed production app.
 - Without a provisioning profile, profile-only entitlements (associated domains, keychain groups, some passkey
   features) make the app fail to launch. Keep the entitlement list minimal and reviewed.
+- Push (`com.apple.developer.aps-environment`) and the data protection keychain need a Developer ID provisioning
+  profile embedded at `Contents/embedded.provisionprofile`, and the signature must claim
+  `com.apple.application-identifier` and `com.apple.developer.team-identifier` next to the entitlement. Without
+  them macOS does not start the app or the keychain refuses. Check that the profile contains every claimed
+  `com.apple.developer.*` entitlement before signing. The pack's `sign.sh` embeds no profile: copy it into the
+  bundle there, before the app itself is signed.
+- Native Sign in with Apple (`com.apple.developer.applesignin`) is not possible in a direct download: Apple puts it
+  into no Developer ID profile, although the App ID shows the capability. Use the web flow instead.
 - If the signing keychain holds identities of more than one team, name the identity explicitly: one release that
   lost its config picked another team's certificate.
 

@@ -6,7 +6,7 @@ import { settleTelemetry } from "../../cli/src/telemetry.ts";
 import { dropGitHookEnv } from "../../gates/src/git-env.ts";
 import { assertPin } from "../../gates/src/pin.ts";
 import { retryMinute } from "./busy-retry.ts";
-import { costTagEnv, findJob, loadSettings, resolveJob, toCron } from "./config.ts";
+import { costTagEnv, findJob, loadResearchSettings, loadSettings, RESEARCH_JOB, resolveJob, toCron } from "./config.ts";
 import { agedOpen, fileBreach } from "./issue-age.ts";
 import { queueTransition } from "./issues.ts";
 import { KIT_COMMAND_TIMEOUT_S } from "./kit.ts";
@@ -25,7 +25,16 @@ import {
 import { retryBusy, runJob } from "./pipeline.ts";
 import { runReleaseHooks } from "./release-hooks.ts";
 import { fixesIn, fixesLogArgs, sweepReleased } from "./release-sweep.ts";
-import { cameBack, digest, fleetDigest, flushReports, reportNoStart, speedLine, speedReport } from "./report.ts";
+import {
+  cameBack,
+  digest,
+  fleetDigest,
+  flushReports,
+  reportNoStart,
+  speedExtra,
+  speedLine,
+  speedReport,
+} from "./report.ts";
 import { acquireReleaseLock, catchUp, listen, pausedBy, quotaPausedUntil, releaseWaitS, trigger } from "./trigger.ts";
 import { EXIT, type Settings } from "./types.ts";
 import { realExec } from "./util.ts";
@@ -230,7 +239,14 @@ async function command(pos: string[], flags: Record<string, string>, rest: strin
       return fail(e instanceof Error ? e.message : String(e));
     }
   }
-  const s = await loadSettings(resolve(flags.repo ?? process.cwd()));
+  const repoDir = resolve(flags.repo ?? process.cwd());
+  // a visitor's question never fails on another job's config (the error goes out with the result and to stderr)
+  const loaded =
+    cmd === "run" && arg === RESEARCH_JOB
+      ? await loadResearchSettings(repoDir)
+      : { settings: await loadSettings(repoDir), configError: "" };
+  const s = loaded.settings;
+  if (loaded.configError) console.error(`config error outside this job (run goes on): ${loaded.configError}`);
   costTagEnv(s, process.env);
   if (cmd === "release") {
     if (!rest.length) return fail("usage: autopilot release -- <command...>");
@@ -270,6 +286,7 @@ async function command(pos: string[], flags: Record<string, string>, rest: strin
       prompt: r.prompt,
       command: r.command,
       steps: r.steps,
+      ...(loaded.configError ? { config_error: loaded.configError } : {}),
     };
     const line = `${s.product}/${arg} ${r.runId}: ${r.status} (${r.outcome})${r.detail ? ` ${r.detail}` : ""}`;
     // A dry run shows the exact host command too: it is the thing to check (limits, profile, toolsets).
@@ -432,7 +449,8 @@ async function command(pos: string[], flags: Record<string, string>, rest: strin
     if (cmd === "report" && arg === "speed") {
       if (flags["dry-run"]) {
         const line = speedLine(ledger, s, Date.now());
-        return ok({ sent: false, ...line }, line.text);
+        const text = [line.text, speedExtra()].filter(Boolean).join("\n");
+        return ok({ sent: false, ...line, text }, text);
       }
       const d = await speedReport(ledger, s);
       return ok(d, d.sent ? d.text : `speed: already reported this week; ${d.text}`);

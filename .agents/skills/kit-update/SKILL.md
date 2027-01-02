@@ -33,7 +33,10 @@ only where the product was customized or swapped a stack layer.
 
 ## Steps
 
-1. `bun run kit check --json`. No newer version: report "up to date" and stop.
+1. Only when `.kit/manifest.json` `kit` has `bundleUrl`: `bun run kit update --fetch --json` downloads the newer bundle.
+   `data.state` `kept` = the old bundle stays: put `data.why` in the report and go on. When `kit check` then
+   finds nothing newer, report the failed download, not "up to date".
+   `bun run kit check --json`. No newer version: report "up to date" and stop.
 2. Create and switch to the branch `kit-update-<target-version>`. Verify: `git status` names it.
 3. Read `.kit/customizations.md` before any change note: one line per deviation, including every stack layer
    the product swapped (auth, hosting, payments, email, git host, signing or store).

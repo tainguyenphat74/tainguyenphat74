@@ -42,6 +42,8 @@ export interface Manifest {
     telemetry?: TelemetryConfig;
     /** Set only by a kit whose `kit.json` names a latest-release URL (latest-release.ts). */
     latestReleaseUrl?: string;
+    /** Where `kit update --fetch` downloads the newer bundle from (bundle-fetch.ts); copied from kit.json. */
+    bundleUrl?: string;
     /** `false`: the owner turned the update check off (`kit update --update-check off`); kept across updates. */
     updateCheck?: false;
     /**

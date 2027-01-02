@@ -669,18 +669,49 @@ export function blogImageCommand(
   return null;
 }
 
-/** Load `kit.config.ts` (or `.json`) from the repo root. */
-export async function loadSettings(repoDir: string): Promise<Settings> {
-  const dir = resolve(repoDir);
+/** The raw `kit.config.ts` (or `.json`) of the repo root. */
+async function loadRaw(dir: string): Promise<Raw> {
   for (const name of ["kit.config.ts", "kit.config.js", "kit.config.json"]) {
     const path = join(dir, name);
     if (!existsSync(path)) continue;
-    const raw = name.endsWith(".json")
+    return name.endsWith(".json")
       ? (JSON.parse(readFileSync(path, "utf8")) as Raw)
       : ((await import(path)) as { default: Raw }).default;
-    return resolveSettings(raw, dir);
   }
   throw new Error(`autopilot: no kit.config.ts in ${dir}`);
+}
+
+/** Load `kit.config.ts` (or `.json`) from the repo root. */
+export async function loadSettings(repoDir: string): Promise<Settings> {
+  const dir = resolve(repoDir);
+  return resolveSettings(await loadRaw(dir), dir);
+}
+
+/**
+ * The settings of a `support-research` run: a visitor waits for it and it uses no other job, so only its own part of
+ * the config is validated. An error anywhere else comes back as `configError` (the caller reports it; every scheduled
+ * run of the product still fails on it) instead of ending the run.
+ */
+export async function loadResearchSettings(repoDir: string): Promise<{ settings: Settings; configError: string }> {
+  const dir = resolve(repoDir);
+  const raw = await loadRaw(dir);
+  let configError = "";
+  try {
+    return { settings: resolveSettings(raw, dir), configError };
+  } catch (e) {
+    configError = e instanceof Error ? e.message : String(e);
+  }
+  const { blog: _blog, trigger: _trigger, search: _search, ...a } = raw.autopilot ?? {};
+  const own = {
+    ...raw,
+    growth: undefined,
+    autopilot: {
+      ...a,
+      support: false,
+      jobs: (a.jobs ?? []).filter((j) => typeof j === "object" && j.id === RESEARCH_JOB),
+    },
+  } as Raw;
+  return { settings: resolveSettings(own, dir), configError };
 }
 
 /** Id of the built-in on-demand research job of the live-chat responder (no kit.config entry needed). */

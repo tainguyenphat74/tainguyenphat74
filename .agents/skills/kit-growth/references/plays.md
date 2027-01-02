@@ -100,3 +100,13 @@ Section `## Plays` of `docs/market.md` holds one bullet per play, exactly:
   "channel", "status"}], "invalid": [{"line", "error"}]}`; the host names it in `KIT_PLAYS_STATUS` (environment or
   `/etc/kit/host.env`, `{product}` replaced). The growth briefing shows it as `plays`: copy each status into its line, fix the invalid lines, and
   never queue a play that has a status there again.
+
+## A growth job that acts, not only reviews
+
+- Put the product's own rules in `autopilot/prompts/growth.md` (it wins over the Kit prompt): a short review, ONE action
+  per run (listing, answer or outreach), keep / kill / scale of one experiment, and the play line in the format above.
+- The job needs `merge: "auto", gate: "full"`. With `merge: none` its plays and experiment log stay on a local branch
+  and the next run does not see them.
+- Search engines challenge a headless browser. Use the search tool of the Kit, or the job skips every answer.
+- After the merge install the product's schedule again (a deleted job keeps its entry otherwise), run the job once and
+  read its ledger row and the action it took.

@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { str } from "../args.ts";
+import { type BundleFetch, bundleLine, FETCH_MS, fetchBundle, kitBundleUrl } from "../bundle-fetch.ts";
 import { companyBlock } from "../company.ts";
 import { loadConfig } from "../config.ts";
 import type { Ctx } from "../ctx.ts";
@@ -258,19 +259,23 @@ function apply(root: string, manifest: Manifest, kit: Kit, plan: Plan, merge: Re
   // A renamed kit publishes one release under both tag names; from then on the product follows the new one.
   const license = kitLicense(kit.root);
   const latestReleaseUrl = kitLatestReleaseUrl(kit.root);
+  const bundleUrl = kitBundleUrl(kit.root);
   const feedback = kitFeedback(kit.root);
   const includedToolKeys = kitIncludedToolKeys(kit.root);
   const telemetry = kitTelemetry(kit.root);
   // A release may move the repos made from it to a new update address, unless the owner chose one.
   const upstream = manifest.kit.upstreamChosen ? undefined : kitUpstream(kit.root);
+  // a release that no longer names the download ends it
+  const { bundleUrl: _was, ...recorded } = manifest.kit;
   manifest.kit = {
-    ...manifest.kit,
+    ...recorded,
     ...(upstream ? { upstream } : {}),
     version: kit.version,
     tagPrefix: kit.tagPrefix,
     commit: kit.commit,
     ...(license ? { license } : {}),
     ...(latestReleaseUrl ? { latestReleaseUrl } : {}),
+    ...(bundleUrl ? { bundleUrl } : {}),
     ...(feedback ? { feedback } : {}),
     ...(includedToolKeys ? { includedToolKeys } : {}),
     ...(telemetry ? { telemetry } : {}),
@@ -569,17 +574,33 @@ export async function update(ctx: Ctx): Promise<Result> {
     if (vendor === "sdk" && manifest.kind === "platform")
       throw new KitError("--vendor sdk is for products; the platform repo keeps its vendored Kit");
   }
-  if (!wantsApply && ctx.args.flags.plan !== true)
+  const fetches = ctx.args.flags.fetch === true;
+  if (!wantsApply && ctx.args.flags.plan !== true && !fetches)
     throw new KitError(
-      "usage: kit update --plan | --apply-pristine | --check | --done <id> | --skip <id> --reason <text>",
+      "usage: kit update --plan | --apply-pristine | --fetch | --check | --done <id> | --skip <id> --reason <text>",
     );
+
+  // `--fetch`, and the first step of a plan: bundle-fetch.ts. An apply fetches only when asked to, so it takes what the
+  // plan showed.
+  const bundle =
+    process.env[REEXEC] !== "1" && (fetches || !wantsApply)
+      ? await fetchBundle(manifest.kit, {
+          offline: ctx.offline,
+          dryRun: ctx.dryRun,
+          pinned: Boolean(str(ctx.args, "to") || str(ctx.args, "kit") || process.env.KIT_SOURCE),
+          timeoutMs: fetches ? FETCH_MS.asked : FETCH_MS.plan,
+        })
+      : null;
+  if (!wantsApply && ctx.args.flags.plan !== true) return fetchResult(bundle);
+  const line = bundle && bundleLine(bundle);
+  if (line) console.error(line);
 
   const writes = wantsApply && !ctx.dryRun;
   // Opt-in usage events (telemetry.ts): an applied or failed update, with the failed step; nothing when not opted in.
   const from = manifest.kit.version;
   const at: UpdateStep = { step: "fetch", startedAt: Date.now() };
   try {
-    return await planOrApply(
+    const result = await planOrApply(
       ctx,
       root,
       manifest,
@@ -588,6 +609,7 @@ export async function update(ctx: Ctx): Promise<Result> {
       vendor as "sdk" | "full" | undefined,
       str(ctx.args, "from-pin"),
     );
+    return bundle ? { ...result, data: { ...result.data, bundle } } : result;
   } catch (error) {
     if (writes)
       sendTelemetry(
@@ -597,6 +619,15 @@ export async function update(ctx: Ctx): Promise<Result> {
       );
     throw error;
   }
+}
+
+/** `kit update --fetch` alone. A bundle that stays is work left (`action_required`), not a failure: exit 0. */
+function fetchResult(bundle: BundleFetch | null): Result {
+  const result: BundleFetch = bundle ?? { state: "off", why: "this kit names no update download (kit.json bundleUrl)" };
+  const line = bundleLine(result);
+  if (result.state === "kept") return actionRequired(line ?? "", { ...result });
+  const quiet = result.state === "off" ? `nothing to download: ${result.why}` : "the update bundle is up to date";
+  return ok({ ...result }, line ?? quiet, result.state === "fetched" ? ["kit update --plan --json"] : []);
 }
 
 /** Where an update is (for the failed-update event): fetch, plan or apply, and the version it goes to. */

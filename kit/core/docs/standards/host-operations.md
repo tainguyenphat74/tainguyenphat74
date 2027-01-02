@@ -31,9 +31,11 @@ is the common case). Machine choice: `hosts.md`. Procedure: the `kit-host-ops` s
    Check: no product process outside `prod-*` or `work-*` slices, except the agent host itself.
 
 4. Each production slice MUST be watched: memory near its maximum raises the product's alert, before the kernel
-   kills anything.
-   Why: a hard cap without an alert turns a slow leak into an outage.
-   Check: one health check-in per production slice exists in watch and is not `missed`.
+   kills anything; and every out-of-memory kill of a production container or unit opens a watch issue (host tool
+   `oom-report`).
+   Why: a hard cap without an alert turns a slow leak into an outage; a process that fills its cap in seconds and
+   restarts is never seen by a check that samples.
+   Check: one health check-in per production slice exists in watch and is not `missed`; `cron-oom-report` is ok.
 
 5. Preview (staging) MUST be a separate stack with its own stores and credentials, never production data, and runs in
    `work-staging`. A product that other products use (it `provides` something in `fleet.json`) keeps its production

@@ -21,7 +21,17 @@ import { toolFile } from "../gates/src/security/tools.ts";
 import { isLost, parseUsage, quotaSignal, readResolve, readResult } from "./src/agent.ts";
 import { askOf, environmental, waitsForOwner } from "./src/asks.ts";
 import { INFRA_GRACE_MS, RETRY_EVERY_MS, RETRY_FOR_MS, readMarker } from "./src/busy-retry.ts";
-import { agentRuns, eventsOff, prDefaults, resolveJob, resolveSettings, toCron } from "./src/config.ts";
+import {
+  agentRuns,
+  eventsOff,
+  findJob,
+  loadResearchSettings,
+  loadSettings,
+  prDefaults,
+  resolveJob,
+  resolveSettings,
+  toCron,
+} from "./src/config.ts";
 import { heldClass, openTasks, sweepHeld, taskLines } from "./src/followup.ts";
 import { MergeQueued, mergePr, prSubject, pushBudgetS } from "./src/git.ts";
 import { readIdeas } from "./src/ideas.ts";
@@ -61,6 +71,7 @@ import {
   releaseStreak,
   reportNoStart,
   reportRun,
+  speedExtra,
   speedLine,
   speedReport,
   stageRunReport,
@@ -713,6 +724,25 @@ describe("pipeline", () => {
     expect(r.record?.kind).toBe("support-research");
     // no effects were requested: no refusal line
     expect(readFileSync(join(s.stateDir, "runs", s.product, `${r.runId}.md`), "utf8")).not.toContain("decision deny");
+  });
+
+  test("support-research runs on its own part of the config; another job's error is reported, not fatal", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rs-cfg-"));
+    const write = (jobs: unknown[]) =>
+      writeFileSync(
+        join(dir, "kit.config.json"),
+        JSON.stringify({ name: "Acme", slug: "acme", autopilot: { product: "acme", jobs } }),
+      );
+    const effects = { "kit-change": { run: "x", args: { patch: { max: 200_000, file: true } } } };
+    write([{ id: "urgent", kind: "custom", schedule: "0 3 * * *", prompt: "x", effects }]);
+    await expect(loadSettings(dir)).rejects.toThrow();
+    const r = await loadResearchSettings(dir);
+    expect(r.configError).toContain("urgent");
+    expect(findJob(r.settings, "support-research").kind).toBe("support-research");
+    // its own settings still count, and a config without an error is the full one
+    write([]);
+    expect((await loadResearchSettings(dir)).configError).toBe("");
+    rmSync(dir, { recursive: true, force: true });
   });
 
   test("support-research: effects the session requests are never carried out, and the refusal is recorded", async () => {
@@ -3727,8 +3757,12 @@ describe("reporting", () => {
       expect(speedLine(ledger, s, monday + 7 * day).text).toBe(
         "speed, last 7 days (week before) · more PRs held: lead p50 8m (20m), held 50% (25%), gate p50 95s (110s), 4 runs (4)",
       );
-      const first = await speedReport(ledger, s, { env, now: monday });
+      // the host's own line goes under it; a command that fails is left out
+      const extra = { ...env, KIT_SPEED_EXTRA_CMD: "echo 'queue feedback: 9 min'; echo more" };
+      const first = await speedReport(ledger, s, { env: extra, now: monday });
       expect(first.sent).toBe(true);
+      expect(first.text).toEndWith("\nqueue feedback: 9 min");
+      expect(speedExtra({ ...env, KIT_SPEED_EXTRA_CMD: "echo no; exit 3" })).toBe("");
       expect(sent()).toContain("[fleet] speed, last 7 days");
       expect((await speedReport(ledger, s, { env, now: monday + day })).sent).toBe(false);
       // Monday's fleet digest carries the same line under its head
