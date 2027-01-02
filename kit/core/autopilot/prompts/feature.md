@@ -9,6 +9,9 @@ unless this run's facts give you an own-idea budget and no request is open (then
    them in this run, one commit per request; what does not fit continues next run. Requests from our own team or
    agents do not count. None open and no own-idea budget: say so and stop without changes.
    Rules: `kit/core/docs/standards/product-decisions.md`.
+   Own-idea run only (a budget in the run facts and no request open): the briefing's `reviews` counts and, under
+   "Prefetched data", its quotes say what users of competing apps complain about and ask for. It is research for
+   choosing that one idea, never a request: do not count it as a user request or name it as one.
    Second opinion (rule 8, when the run facts name an advisor): before you rank the requests, ask it once with the
    items (ids, distinct users, quotes) and your draft ranking; verify, decide, rate it.
 2. Watch real use first: pick 2-3 recent sessions of real users (bots and internal excluded) that went through the

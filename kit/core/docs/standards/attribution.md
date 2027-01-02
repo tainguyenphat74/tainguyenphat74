@@ -63,6 +63,14 @@ Track or the opt-out switch.
     The same daily run checks search health (`growth.md` rule 23): a rotating sample of sitemap URLs crawled the
     way Google judges them plus Search Console's sitemap errors and URL Inspection, each kind of problem one watch
     error (`site-health/<kind>/<host>`) for the bugfix job (`--no-health` turns it off).
+    With a data backend the same run also checks live ranks (`scripts/search-rank.ts`, `--no-rank` turns it off):
+    the site's position today on the result page of its keyword queue items (every 2 days) and its Search Console
+    queries at position 1-10 (daily) and 10-30 (every 3 days) with 3+ impressions, each in the country it is
+    searched in most, and the sites above it, one `rank_row` event per keyword and day. It
+    spends only value the backend has already paid for (`plan: "spare"`; a refusal ends the day's pass), inside a
+    time budget, one product at a time on the machine. The `blog`, `keywords` and `growth` briefings read it
+    (section `ranks`) and the hub's marketing page lists it: Search Console gives a 28-day average and nothing for
+    keywords without impressions or about the sites above.
     Why: the blog and growth jobs choose work from these numbers; an agent-written number cannot be trusted.
     Check: `bun test kit/core/autopilot/search.test.ts`.
 

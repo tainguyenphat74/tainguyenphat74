@@ -18,7 +18,7 @@ import {
   toDigest,
 } from "./src/followup.ts";
 import { Ledger } from "./src/ledger.ts";
-import { closeDecision, openAsk, openAsks, runResult } from "./src/outbox.ts";
+import { closeDecision, openAsk, openAsks, ownerAsksOpen, runResult } from "./src/outbox.ts";
 import { buildPrompt } from "./src/prompt.ts";
 import { cameBack, classify } from "./src/report.ts";
 import type { RunRecord, Settings } from "./src/types.ts";
@@ -678,6 +678,33 @@ test("a security run's leftover is the input of the job's next run, not only a d
     // the next security session had it in its prompt: settled
     ledger.upsertRun(rec({ job: "security", kind: "security", outcome: "merged", started_at: idea.started_at + 5000 }));
     expect(openAsks(ledger, "demo", "security", 0, true)).toEqual([]);
+  } finally {
+    ledger.close();
+  }
+});
+
+test("an owner ask that still waits is shown to every session of the product, so a second job does not ask again", () => {
+  // one provider top-up reached the owner as three "needs you" lines: the urgent job, the bug job and the follow-up
+  // job each asked for it in their own words
+  const s = settings();
+  const ledger = Ledger.open(s.stateDir);
+  try {
+    const ask = "needs: owner(money) Top up the speech provider account (balance exhausted)";
+    const urgent = rec({ job: "bugfix-urgent", action: ask });
+    ledger.upsertRun(urgent);
+    ledger.upsertRun(rec({ job: "growth", kind: "growth", action: "try a comparison page" })); // not the owner's
+    ledger.upsertRun(rec({ job: "blog", kind: "blog", action: "needs: owner(money) Buy the stock photo plan" }));
+    ledger.upsertRun(rec({ job: "blog", kind: "blog", outcome: "released" })); // the job's newer run replaced its ask
+    const open = ownerAsksOpen(ledger, "demo", 0);
+    expect(open.map((r) => [r.job, r.run_id])).toEqual([["bugfix-urgent", urgent.run_id]]);
+    const job = s.jobs.find((j) => j.id === "bugfix")!;
+    const ownerAsks = open.map((r) => ({ runId: r.run_id, job: r.job, action: r.action }));
+    const prompt = buildPrompt(s, job, { runId: "R9", briefing: "", deadline: Date.now(), ownerAsks });
+    expect(prompt).toContain("already asked of the owner and still waiting (do not ask for the same step again");
+    expect(prompt).toContain(`  - bugfix-urgent run ${urgent.run_id}: ${ask}`);
+    // decided by the owner (closed): nothing is shown any more
+    closeDecision(ledger, s, urgent.run_id, "topped up", urgent.started_at + 9000);
+    expect(ownerAsksOpen(ledger, "demo", 0)).toEqual([]);
   } finally {
     ledger.close();
   }

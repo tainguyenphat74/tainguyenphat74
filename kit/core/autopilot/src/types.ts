@@ -32,6 +32,7 @@ export interface Job
       | "inputs"
       | "profile"
       | "minIntervalH"
+      | "sources"
     >
   > {
   schedule: string | null;
@@ -43,6 +44,8 @@ export interface Job
   /** Typed effects the session may request (`JobConfig.effects`, checked); empty = none. */
   effects: Record<string, EffectSpec>;
   sandbox: { hosts: string[]; prefetch?: string; services: Record<string, ServiceSpec> };
+  /** Required sources from kit.config (`JobConfig.sources`), else unset (the kind's, `sources.ts`). */
+  sources?: { required: string[] };
   /** Fleet lane from kit.config (`JobConfig.lane`), else unset (the kind decides). */
   lane?: string;
   /** Least hours between two shipped runs (`JobConfig.minIntervalH`), else unset. */
@@ -122,6 +125,8 @@ export interface Settings {
    * (`KIT_BLOG_IMAGE_BINDS`, env or host file). */
   blogImageDirs: string[];
   blogImageBinds: string;
+  /** Directory hosts a `listing` effect may queue: `growth.directories` and the host's `KIT_LISTING_HOSTS`. */
+  listingHosts: string[];
   /** The weekly post numbers (`AutopilotConfig.blog.weekly`), or null when the product sets none. */
   blogWeekly: Required<BlogWeekly> | null;
   /** Decision layer (standard `security.md`): canary files (config + host `KIT_CANARY_FILES`) and the second check. */

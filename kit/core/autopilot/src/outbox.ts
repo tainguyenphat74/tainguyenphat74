@@ -133,6 +133,24 @@ export function openAsks(
   return [...own, ...handed].sort((a, b) => a.started_at - b.started_at);
 }
 
+/**
+ * What the product already asked of its owner and still waits for, oldest first: per job the newest real run, when it
+ * ended with an owner ask (`waitsForOwner`) nobody closed. Every session of the product is shown these, so a second
+ * job does not ask for the same step in its own words (each wording was one more "needs you" line for the owner).
+ */
+export function ownerAsksOpen(ledger: Ledger, product: string, sinceMs: number): RunRecord[] {
+  const all = ledger.listRuns(sinceMs, 3000, product);
+  const closed = new Set(all.filter((r) => r.run_id.endsWith(".closed")).map((r) => r.run_id.slice(0, -7)));
+  const newest = new Map<string, RunRecord>();
+  // newest first: the first real, finished run of a job is its standing decision
+  for (const r of all)
+    if (!r.run_id.includes(".") && r.status !== "running" && r.status !== "skipped" && !newest.has(r.job))
+      newest.set(r.job, r);
+  return [...newest.values()]
+    .filter((r) => waitsForOwner(r) && !closed.has(r.run_id))
+    .sort((a, b) => a.started_at - b.started_at);
+}
+
 /** The newest open ask of the job (`openAsks`), or null. */
 export function openAsk(
   ledger: Ledger,

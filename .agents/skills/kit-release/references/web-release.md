@@ -14,8 +14,10 @@ In the server package: `bun run deploy:production`, preview with `bun run deploy
 3. With the API in the release: records a database restore point in `.kit/deploys/`, then applies pending migrations.
 4. All deployed Workers at once: uploads a version without traffic, then gives it a small share (10%).
 5. Polls health pinned to the new version, then observes (120 s with the API in the release, 45 s without):
-   health plus the watch error count of the release. It needs `WATCH_URL` and `WATCH_READ_TOKEN` on the deploying
-   machine; without them it decides on health alone and says so.
+   health plus the watch error count of the release. It needs `WATCH_URL` and `WATCH_READ_TOKEN` (else
+   `WATCH_TOKEN`) on the deploying machine. A product that reports to Watch but lacks one of them there is rolled back
+   ("the error check cannot run"); check with `bun kit/core/rollout/cli.ts errors --project <id>`. Only a product
+   with no Watch setting, or `KIT_ROLLOUT_ERROR_CHECK=off`, decides on health alone and says so.
 6. Promotes to 100% (website and app after the API), or sends every Worker of the release back to its previous
    version and exits `5`.
 7. Runs `<server-package>/scripts/smoke.ts`, then tags the commit `deploy-<stamp>`. The last line and the deploy log's `timings`

@@ -71,9 +71,16 @@ const must = (o: Options, argv: string[], opts?: Parameters<Sys["run"]>[1]) => {
   if (o.sys.run(argv, opts).code !== 0) throw new Error(`failed: ${argv.join(" ")}`);
 };
 
-async function healthy(o: Options, url: string, waitS: number): Promise<boolean> {
+async function probeHealth(o: Options, url: string, buildCommit?: string): Promise<"ok" | "unhealthy" | "build"> {
+  const { sys } = o;
+  const health = buildCommit && sys.fetchHealth ? await sys.fetchHealth(url) : { ok: await sys.fetchOk(url) };
+  if (!health.ok) return "unhealthy";
+  return health.kitCommit !== undefined && health.kitCommit !== buildCommit ? "build" : "ok";
+}
+
+async function healthy(o: Options, url: string, waitS: number, buildCommit?: string): Promise<boolean> {
   for (let i = 0; ; i++) {
-    if (await o.sys.fetchOk(url)) return true;
+    if ((await probeHealth(o, url, buildCommit)) === "ok") return true;
     if (i >= waitS) return false;
     await o.sys.sleep(1000);
   }
@@ -130,8 +137,11 @@ async function installService(o: Options, spec: ServiceSpec): Promise<number> {
   // the Kit commit of this copy (null for a vendored kit; a scratch render calls no tool): --check compares against
   // it, not against wherever the checkout is later
   const commit = l.scratch ? null : kitCommit(o, l.kitRoot);
-  const appMarker = `${JSON.stringify(commit ? { hash: source.hash, commit } : { hash: source.hash })}\n`;
   const had = existsSync(marker) ? JSON.parse(readFileSync(marker, "utf8")) : {};
+  // A later pin can refer to identical service files. Keep the build identity in that case, without restarting.
+  const buildCommit: string | undefined =
+    had.hash === source.hash ? (had.buildCommit ?? had.commit) : (commit ?? undefined);
+  const appMarker = `${JSON.stringify({ hash: source.hash, commit: commit ?? undefined, buildCommit })}\n`;
   if (had.hash === source.hash && (had.commit ?? null) !== commit) writeFileSync(marker, appMarker); // same code
   if ((had.hash ?? "") !== source.hash) {
     const staged = `${l.opt}/app.new`;
@@ -223,7 +233,7 @@ async function installService(o: Options, spec: ServiceSpec): Promise<number> {
     } else if (!active) must(o, [systemctl(), "start", l.unit]);
   }
   writeFileSync(started, envHash);
-  if (!(await healthy(o, l.url, o.config.healthWaitS ?? 30))) {
+  if (!(await healthy(o, l.url, o.config.healthWaitS ?? 30, buildCommit))) {
     const where = launchd ? `its logs: ${l.logDir}` : `the unit's journal: ${l.unit}`;
     sys.log(`${spec.name}: NOT healthy at ${l.url} (read ${where})`);
     return SERVICE_EXIT.drift;
@@ -320,8 +330,9 @@ async function checkInstalled(o: Options, spec: ServiceSpec): Promise<number> {
   if (l.sliceFile && read(l.sliceFile) !== renderSlice(spec, l)) drift.push(`differs: ${l.sliceFile}`);
   if (bun.copyFrom && !existsSync(l.real(bun.path))) drift.push(`missing: ${bun.path}`);
   const marker = read(`${l.app}/.kit-app.json`);
+  const installed = marker ? JSON.parse(marker) : null;
   if (!marker) drift.push(`missing: ${l.app}`);
-  else if (JSON.parse(marker).hash !== appSource(spec, l).hash) drift.push(`differs: ${l.app} (source changed)`);
+  else if (installed.hash !== appSource(spec, l).hash) drift.push(`differs: ${l.app} (source changed)`);
   const env = read(l.envFile);
   if (env === null) drift.push(`missing: ${l.envFile}`);
   else {
@@ -348,7 +359,11 @@ async function checkInstalled(o: Options, spec: ServiceSpec): Promise<number> {
         };
     if (!state.loaded) drift.push(`${launchd ? "not loaded" : "not enabled"}: ${launchd ? l.target : l.unit}`);
     if (!state.running) drift.push(`not ${launchd ? "running" : "active"}: ${launchd ? l.target : l.unit}`);
-    else if (!(await sys.fetchOk(l.url))) drift.push(`unhealthy: ${l.url}`);
+    else {
+      const health = await probeHealth(o, l.url, installed?.buildCommit ?? installed?.commit);
+      if (health === "unhealthy") drift.push(`unhealthy: ${l.url}`);
+      if (health === "build") drift.push(`differs: ${l.url} reports a different Kit build than the installed app`);
+    }
   }
   for (const line of drift) sys.log(line);
   if (drift.length === 0) sys.log(`${spec.name}: no drift${l.scratch ? "" : `, healthy (${l.url})`}`);
@@ -549,6 +564,16 @@ function realSys(): Sys {
         return (await fetch(url, { signal: AbortSignal.timeout(5000) })).ok;
       } catch {
         return false;
+      }
+    },
+    async fetchHealth(url) {
+      try {
+        const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+        if (!response.ok) return { ok: false };
+        const body = await response.json().catch(() => null);
+        return { ok: true, kitCommit: body?.kit_commit };
+      } catch {
+        return { ok: false };
       }
     },
     portBusy: (host, port) =>

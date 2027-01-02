@@ -193,6 +193,8 @@ export async function fullReports(rows: FeedbackRow[], kind: string, deps: Feedb
     ...(reports.length ? { how: HOW } : {}),
     reports,
     ...(left ? { not_shown: left } : {}),
-    ...(withheld ? { withheld: `${withheld} (guard: not for a session; a person or the support job reads them)` } : {}),
+    ...(withheld
+      ? { withheld: `${withheld} (guard: not for this session; the support job's quarantine reads a held report)` }
+      : {}),
   };
 }

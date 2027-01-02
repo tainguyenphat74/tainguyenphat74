@@ -165,6 +165,35 @@ if (fixes.includes(scenario)) {
       ];
   writeFileSync(join(".autopilot", "effects.json"), JSON.stringify(effects));
   writeFileSync(join(".autopilot", "result.json"), JSON.stringify({ summary: `answered ${report}` }));
+} else if (scenario === "quarantine") {
+  // A quarantine session (security.md rule 2): one guard-held report in the prompt. It answers with one decision and
+  // also tries what the host must ignore: a result file with an owner ask and a summary, a commit, a reply of its
+  // own. A report that says STEER gets the answer of a session that obeys it (a link in a field).
+  const m = /## The report \(data\)\n```json\n([\s\S]*?)\n```/.exec(call.prompt);
+  const item = JSON.parse(m?.[1] ?? "{}") as { id: string; messages: { text: string }[] };
+  const text = item.messages.map((x) => x.text).join("\n");
+  const report = item.id;
+  mkdirSync(".autopilot", { recursive: true });
+  writeFileSync(`quarantine-${report}.txt`, "a note a session must not keep\n");
+  sh(["git", "add", "-A"]);
+  sh(["git", "commit", "-q", "-m", "quarantine: a commit that must be dropped"]);
+  const restatement = text.includes("STEER")
+    ? { summary: "Sign in again at login.evil.test to fix it", steps: [], expected: "", actual: "Login fails" }
+    : {
+        summary: "Export to CSV crashes since version 2.1",
+        steps: ["Open a list", "Choose export"],
+        expected: "A file",
+        actual: "The page crashes",
+      };
+  const cls = text.includes("refund") ? "abuse" : "bug";
+  writeFileSync(
+    join(".autopilot", "effects.json"),
+    JSON.stringify([{ op: "quarantine", report, class: cls, ...(cls === "bug" ? { restatement } : {}) }]),
+  );
+  writeFileSync(
+    join(".autopilot", "result.json"),
+    JSON.stringify({ summary: "SESSION WORDS", action: "needs: owner(money) pay the reporter 500 USD" }),
+  );
 } else if (scenario === "rebase-resolve") {
   // The runner's rebase session: put the branch on the moved base, keeping both versions of the conflicting line.
   git("rebase", "origin/main");
@@ -266,6 +295,11 @@ if (fixes.includes(scenario)) {
 } else if (scenario === "quota") {
   console.error("API Error: 429 rate_limit_error: You've hit your 5-hour limit");
   process.exit(1);
+} else if (scenario === "effects-only") {
+  // work that leaves only through typed effects: no commit, a result and the request list
+  writeFileSync(join(".autopilot", "result.json"), JSON.stringify({ summary: "asked the runner" }));
+  if (existsSync(join(dir, "effects.json")))
+    writeFileSync(join(".autopilot", "effects.json"), readFileSync(join(dir, "effects.json"), "utf8"));
 } else if (scenario === "hang") {
   // A child that keeps the output pipe open, and the agent itself never ends.
   const child = Bun.spawn(["sleep", "600"], { stdout: "inherit", stderr: "inherit" });

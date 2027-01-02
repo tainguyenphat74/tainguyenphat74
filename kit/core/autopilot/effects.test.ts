@@ -1,10 +1,19 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { resolveJob } from "./src/config.ts";
+import { listingHosts, resolveJob } from "./src/config.ts";
 import { lastEffects, logRefused, tallyEffects } from "./src/effect-counts.ts";
-import { carryOut, checkRequests, effectsPromptLines } from "./src/effects.ts";
+import { carryOut, checkRequests, effectsPromptLines, readEffects } from "./src/effects.ts";
 import { realExec } from "./src/util.ts";
 
 // Typed effects (security.md rule 21): the attack paths of a session-written request list and the once/per-day rules.
@@ -42,6 +51,50 @@ const job = (run = "cat") =>
 const ok = { op: "outreach", args: { to: "ana@shop.example", subject: "Hello", body: "Hi Ana,\nthanks" } };
 
 describe("typed effects", () => {
+  test("listing: only a URL on the product's or the host's directory list is queued, never any https URL", () => {
+    // the queued URL is opened by the job with the team's browser logins: a link from a stranger's mail must not get there
+    const j = resolveJob({
+      id: "growth",
+      kind: "growth",
+      effects: {
+        listing: {
+          run: "true",
+          args: { id: { max: 60, required: true }, url: { max: 300, required: true, url: true } },
+        },
+      },
+    });
+    const ask = (url: string, listingHosts?: string[]) =>
+      checkRequests([{ op: "listing", args: { id: "d1", url } }], j, { canaries: [], listingHosts });
+    const hosts = listingHosts(["apps.example.org", "*.lists.example"], {
+      KIT_LISTING_HOSTS: "dir.example.net, bad/host",
+      KIT_HOST_ENV: "/nonexistent",
+    });
+    expect(hosts).toEqual(["apps.example.org", "*.lists.example", "dir.example.net"]);
+    expect(ask("https://apps.example.org/submit", hosts).ok).toHaveLength(1);
+    expect(ask("https://bots.lists.example/add", hosts).ok).toHaveLength(1);
+    expect(ask("https://evil.example.com/apps.example.org", hosts).refused.join()).toMatch(
+      /url: not a directory on the list/,
+    );
+    expect(ask("https://apps.example.org.evil.test/", hosts).refused.join()).toMatch(/not a directory on the list/);
+    expect(ask("https://apps.example.org/submit").refused.join()).toMatch(/not a directory on the list/); // no list = none
+    // a request that names no URL at all is no way round the list
+    const loose = resolveJob({
+      id: "growth",
+      kind: "growth",
+      effects: { listing: { run: "true", args: { id: { max: 60, required: true }, url: { max: 300, url: true } } } },
+    });
+    expect(
+      checkRequests([{ op: "listing", args: { id: "d1" } }], loose, {
+        canaries: [],
+        listingHosts: hosts,
+      }).refused.join(),
+    ).toMatch(/no URL of a directory on the list/);
+    expect(effectsPromptLines(j, "", hosts)).toContain(
+      "directory hosts, any other is refused: apps.example.org, *.lists.example, dir.example.net",
+    );
+    expect(() => listingHosts(["https://apps.example.org/x"], {})).toThrow("not a host name");
+  });
+
   test("config: malformed tables are refused when the job loads", () => {
     const bad = (effects: unknown) => () =>
       resolveJob({ id: "g", kind: "growth", effects: effects as Record<string, never> });
@@ -225,5 +278,81 @@ describe("typed effects", () => {
     expect(deny({ invalid: "not JSON" }).none).toEqual(["requests"]);
     expect(deny([{ op: "nope", args: {} }]).none).toEqual(["undeclared op"]);
     expect(deny([])).toEqual({ none: [], refused: 0, text: "" });
+  });
+
+  test("a file field: the runner reads the named file of .autopilot/ with the list; links, paths and other bytes are refused", () => {
+    const j = resolveJob({
+      id: "fix",
+      kind: "custom",
+      prompt: "p.md",
+      effects: {
+        land: { run: "cat", max: 3, args: { patch: { max: 200, required: true, file: true }, title: { max: 40 } } },
+      },
+    });
+    expect(() =>
+      resolveJob({
+        id: "f",
+        kind: "custom",
+        prompt: "p.md",
+        effects: { land: { run: "x", args: { p: { max: 200_000, file: true } } } },
+      }),
+    ).toThrow(/max must be 1-100000/);
+    expect(() =>
+      resolveJob({
+        id: "f",
+        kind: "custom",
+        prompt: "p.md",
+        effects: { land: { run: "x", args: { p: { max: 9, file: true, multiline: true } } } },
+      }),
+    ).toThrow(/a file field takes no/);
+    const tree = temp();
+    const home = join(tree, ".autopilot");
+    mkdirSync(home);
+    const ask = (...names: unknown[]) => {
+      writeFileSync(
+        join(home, "effects.json"),
+        JSON.stringify(names.map((patch) => ({ op: "land", args: { patch } }))),
+      );
+      return checkRequests(readEffects(tree, j), j, { canaries: ["CANARY-VALUE-1"], env: {} });
+    };
+    writeFileSync(join(home, "a.patch"), "--- a/x\n+++ b/x\n\t+one\r\n");
+    const got = ask("a.patch");
+    expect(got.refused).toEqual([]);
+    expect(got.ok[0]?.args.patch).toBe("--- a/x\n+++ b/x\n\t+one\r\n");
+    // without the job (another reader of the list) the name stays a name
+    expect((readEffects(tree) as { args: { patch: string } }[])[0]?.args.patch).toBe("a.patch");
+    // not a plain name under .autopilot/, a link, a second name of another file, too big, no UTF-8, a control character
+    const outside = join(temp(), "secret");
+    writeFileSync(outside, "host file");
+    symlinkSync(outside, join(home, "link.patch"));
+    linkSync(outside, join(home, "hard.patch"));
+    writeFileSync(join(home, "big.patch"), "x".repeat(201));
+    writeFileSync(join(home, "bin.patch"), Buffer.from([0x66, 0xff, 0xfe]));
+    writeFileSync(join(home, "ctl.patch"), "a\u0007b");
+    for (const name of [
+      "../a.patch",
+      "/etc/hostname",
+      "sub/a.patch",
+      "link.patch",
+      "hard.patch",
+      "big.patch",
+      "bin.patch",
+      "effects.json",
+      "none",
+      7,
+    ])
+      expect(ask(name).refused.join()).toMatch(/no plain text file of that name/);
+    expect(ask("ctl.patch").refused.join()).toMatch(/control characters/);
+    // a canary in the file is found like one in the list: nothing is carried out
+    writeFileSync(join(home, "leak.patch"), "+ key CANARY-VALUE-1");
+    expect(ask("leak.patch")).toMatchObject({ ok: [], attack: true });
+    // all files of a run share one budget; a refused one does not refuse the others
+    expect(ask("a.patch", "big.patch", "a.patch").ok).toHaveLength(2);
+    expect(effectsPromptLines(j)).toContain("patch* (the NAME of a text file you wrote in .autopilot/");
+    // a link in place of the run's folder reads nothing (it would read the host's files with the runner's rights)
+    const linked = temp();
+    symlinkSync(home, join(linked, ".autopilot"));
+    expect(readEffects(linked, j)).toEqual({ invalid: "not a regular file or over 64 KiB" });
+    expect(readEffects(temp(), j)).toBeNull();
   });
 });

@@ -492,7 +492,12 @@ export const researchProvider: Provider = {
   jobs: ["growth"],
   async run(env) {
     const creds = cashbookClientEnv();
+    const keywords = "../../../autopilot/src/keywords.ts";
+    const host = (await import(keywords).catch(() => null)) as
+      | typeof import("../../../autopilot/src/keywords.ts")
+      | null;
     return researchBrief({
+      ...(host ? { hostSetting: (name: string) => host.hostSetting(name) } : {}),
       root: env.root,
       product: env.config.services?.cashbook?.project ?? env.manifest.product.id,
       config: env.config,
@@ -506,6 +511,48 @@ export const researchProvider: Provider = {
         return rows as unknown as SearchRow[];
       },
     });
+  },
+};
+
+/**
+ * `blog`, `keywords` and `growth` jobs: the search collector's live rank checks (`rank_row` events,
+ * `autopilot/src/ranks.ts`): the site's position today on the result pages of its keywords, what fell or rose, the
+ * queue keywords it is not listed for and the sites above it. Site names and the product's own keywords only.
+ */
+export const ranksProvider: Provider = {
+  id: "ranks",
+  channel: "watch-events",
+  jobs: ["blog", "keywords", "growth"],
+  async run(env) {
+    const mod = "../../../autopilot/src/ranks.ts";
+    const { rankBrief, rankRowsSql } = (await import(mod).catch(() => {
+      throw new Unavailable("kit/core/autopilot is not installed");
+    })) as typeof import("../../../autopilot/src/ranks.ts");
+    const { rows } = await watchSql(watchAccess(env), rankRowsSql());
+    const read = rows as unknown as import("../../../autopilot/src/ranks.ts").RankRead[];
+    return rankBrief(read, env.kind === "growth" || env.job === "growth" ? 6 : 12);
+  },
+};
+
+/**
+ * `feature`, `growth` and store-listing jobs (`aso`, `listings`): the digest of the search collector's weekly store
+ * reviews (`review_row` events, `autopilot/src/store-reviews.ts`): what users of the competing apps the product names
+ * complain about, ask for and praise. Outsiders' text: its own channel, which a session gets only as quoted data.
+ */
+export const reviewsProvider: Provider = {
+  id: "reviews",
+  channel: "store-reviews",
+  jobs: ["feature", "growth", "aso", "listings"],
+  async run(env) {
+    const mod = "../../../autopilot/src/store-reviews.ts";
+    const { reviewBrief, reviewRowsSql } = (await import(mod).catch(() => {
+      throw new Unavailable("kit/core/autopilot is not installed");
+    })) as typeof import("../../../autopilot/src/store-reviews.ts");
+    const { rows } = await watchSql(watchAccess(env), reviewRowsSql());
+    // a product that names no apps has no section at all: nothing for its jobs to skip over
+    if (!rows.length)
+      throw new Unavailable("no store reviews collected: not configured (docs/market.md names no apps)");
+    return reviewBrief(rows as unknown as import("../../../autopilot/src/store-reviews.ts").ReviewRead[]);
   },
 };
 
@@ -621,6 +668,8 @@ export const PROVIDERS: Provider[] = [
   researchProvider,
   playsProvider,
   searchProvider,
+  ranksProvider,
+  reviewsProvider,
   keywordsProvider,
   serviceProvider("watch"),
   feedbackProvider,

@@ -13,7 +13,7 @@ budget: the posting job posts, you set how much and where (`growth.md` rules 5, 
 - `growth.search`: search clicks and impressions for this window and the one before.
 - `research`: competitors, target queries with their position, community sites, the thread cap, and the product's
   data providers' answers (behind the spend guard); `skipped` names the rest.
-- `search`: low-CTR pages and queries at position 5-20 (ideas for the blog job).
+- `search`, `ranks`: low-CTR pages, rank 5-20 queries, live ranks (blog ideas).
 - `rechecks`: due feature results; write each (`how`).
 - `cashbook`: spend per vendor and budget; count it to the channel it pays for.
 - `docs/growth.md`: the previous table and start dates; `docs/growth-decisions.md`: the decision log (open

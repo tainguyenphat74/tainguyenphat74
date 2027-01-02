@@ -10,6 +10,14 @@ import { spawnShell } from "../../../gates/src/index.ts";
  * product configured (`growth.research.providers` in kit.config.ts). A provider is a command, never a vendor client
  * in the kit, and runs only after cashbook's spend guard allowed it; its cost is reported back to cashbook
  * (`growth.md` rule 9). Nothing configured: the section names the free sources and what was skipped.
+ *
+ * Host default: a machine that has a research data command sets `KIT_RESEARCH_DATA` (host settings, the same
+ * protocol) and every product's growth job gets the three providers without a config line; a product's own
+ * `providers` entry wins per kind. `KIT_RESEARCH_DATA_VENDORS` names the vendor and the estimate per kind for the
+ * spend guard (`keywords=search-data:0.02,communities=social-data:0.1,...`; default vendor `research-data`, 0 USD =
+ * the command guards and books its own calls). A provider also gets the product's main language and market
+ * (`keywords.langs[0]`, `keywords.markets`), the keyword seeds as target queries when `growth.research.queries` is
+ * empty, and the competitors of `docs/market.md` when none are configured.
  */
 export const RESEARCH_KINDS = ["keywords", "communities", "competitors"] as const;
 export type ResearchKind = (typeof RESEARCH_KINDS)[number];
@@ -32,6 +40,8 @@ export interface ResearchDeps {
   creds?: { url: string; client: string; secret: string };
   /** Search Console query rows from watch (the `search_row` events the collector writes), if readable. */
   searchRows?: () => Promise<SearchRow[]>;
+  /** Reads a host setting (`KIT_RESEARCH_DATA`: the machine's research data command); none = products' own only. */
+  hostSetting?: (name: string) => string | undefined;
   now?: number;
 }
 
@@ -145,6 +155,31 @@ export async function runHook(
   }
 }
 
+/** The host's research data command as a hook for `kind` (header), or undefined. */
+export function hostHook(kind: ResearchKind, setting: (name: string) => string | undefined): ResearchHook | undefined {
+  const run = setting("KIT_RESEARCH_DATA");
+  if (!run) return undefined;
+  const entry = (setting("KIT_RESEARCH_DATA_VENDORS") ?? "")
+    .split(",")
+    .map((e) => /^\s*([a-z]+)\s*=\s*([a-z0-9._-]+)(?::([0-9.]+))?\s*$/i.exec(e))
+    .find((m) => m?.[1] === kind);
+  return { run, vendor: entry?.[2] ?? "research-data", usd: Number(entry?.[3] ?? 0) || 0 };
+}
+
+/** `Name https://page` for each competitor line of the product's `docs/market.md` (section Competitors), at most 8. */
+export function marketCompetitors(root: string): string[] {
+  let text: string;
+  try {
+    text = readFileSync(join(root, "docs", "market.md"), "utf8");
+  } catch {
+    return [];
+  }
+  const section = /^##\s+Competitors\b.*$([\s\S]*?)(?=^##\s|(?![\s\S]))/m.exec(text)?.[1] ?? "";
+  return [...section.matchAll(/^\s*[-*]\s+\**([^(\n:*]{2,60}?)\**\s*\(?\s*(https?:\/\/[^\s)]+)/gm)]
+    .map((m) => `${(m[1] ?? "").trim()} ${(m[2] ?? "").replace(/[.,:;]+$/, "")}`)
+    .slice(0, 8);
+}
+
 const list = (v: unknown, cap: number) =>
   (Array.isArray(v) ? v : [])
     .map((x) => String(x).trim())
@@ -184,11 +219,23 @@ export async function researchBrief(d: ResearchDeps): Promise<Record<string, unk
           : `"${q}": not in the Search Console rows${rows.length ? "" : ` (${rowsNote})`}`;
       })
     : "none set (growth.research.queries): track the top queries of the `search` section";
-  const input = { product: d.product, site: d.config.growth?.site, competitors, queries, communities, threads };
+  const kw = d.config.keywords ?? {};
+  const lang = kw.langs?.[0] ?? "en";
+  const input = {
+    product: d.product,
+    site: d.config.growth?.site,
+    competitors: competitors.length ? competitors : marketCompetitors(d.root),
+    queries: queries.length ? queries : list(kw.seeds, 12),
+    communities,
+    threads,
+    lang,
+    ...(kw.markets?.[lang] ? { market: kw.markets[lang] } : {}),
+  };
   const providers = r.providers ?? {};
+  const setting = d.hostSetting ?? (() => undefined);
   const skipped: string[] = [];
   for (const kind of RESEARCH_KINDS) {
-    const hook = providers[kind];
+    const hook = providers[kind] ?? hostHook(kind, setting);
     if (!hook) {
       skipped.push(`${kind}: no provider configured (${FREE[kind]})`);
       continue;

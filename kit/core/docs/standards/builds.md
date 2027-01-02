@@ -15,6 +15,8 @@ Android emulator, Windows, containers). Where steps run: `hosts.md`. Sizing: `do
 
 3. Build caches MUST be shared per product on each build machine. They MUST NOT be keyed by worktree or branch.
    Why: a cache per worktree costs a full compile and gigabytes of disk for every new worktree.
+   One exception: a gate in a warm checkout of the build queue (`<repo>-pool<k>-<hash>`) gets `KIT_BUILD_SLOT=pool<k>`
+   from `kit gate`, because two gates of one product may run there at once. The pool is small, so are the folders.
    Check: one cache path per product on the machine; the build log of a fresh worktree shows cache hits.
 
 4. `gate:full` MUST run unit tests plus one smoke test per platform. The full device or configuration matrix

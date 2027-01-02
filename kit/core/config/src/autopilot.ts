@@ -106,6 +106,15 @@ export interface JobConfig {
     services?: Record<string, ServiceSpec>;
   };
   /**
+   * Sources this job cannot do its work without (`autopilot.md` rule 21): briefing provider ids (`watch`, `feedback`,
+   * `growth`, a `context.providers` id), `requests` ids, or names its `sandbox.prefetch` prints as
+   * `<name>: NOT READ (<reason>)` when it could not read them. None of them read = no session; a run that changed
+   * nothing while one was unread ends `failed / sources_unread`, never `ok`. Default by kind: `bugfix` watch and
+   * feedback (an urgent one: watch), `feature` feedback and its request sources, `growth` growth, `keywords` keywords,
+   * others none; a prefetch that read nothing at all always counts. `[]` = none.
+   */
+  sources?: { required: string[] };
+  /**
    * Typed effects (standard `security.md` rule 21): actions that leave the run (a mail, a store update, a listing)
    * which the session only REQUESTS in `.autopilot/effects.json` (`[{op, args}]`). After the run the runner checks
    * each request against this table and carries out the allowed ones with the operator's command, outside the box
@@ -451,6 +460,12 @@ export interface EffectField {
   email?: true | string[];
   /** one https URL without credentials; a list = only hosts matching those globs (`*.name`) */
   url?: true | string[];
+  /**
+   * the value names a text file the session wrote in `.autopilot/` (one plain name); the runner reads it with the
+   * request list and hands its content on (`max` = bytes, up to 100000; lines allowed). For an artefact too big for
+   * a form field, such as a patch a host command lands. No pattern, email, url or multiline with it.
+   */
+  file?: boolean;
 }
 
 /** One more place where users ask for features (`JobConfig.requests`, `host/autopilot/src/requests.ts`). */
@@ -530,4 +545,10 @@ export interface GrowthSettings {
   eventFilters?: Record<string, GrowthEventFilter>;
   /** Window in days (default 28). */
   days?: number;
+  /**
+   * Host names (globs such as `*.example.org`) of the directories, registries and launch sites this product may be
+   * listed on, besides the host's shared list (`KIT_LISTING_HOSTS`). The growth job's `listing` effect queues a URL
+   * only on one of them (`security.md` rule 21): a link found in a stranger's page or mail is never queued.
+   */
+  directories?: string[];
 }

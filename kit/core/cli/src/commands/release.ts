@@ -21,6 +21,7 @@ async function smoke(ctx: Ctx): Promise<Result> {
   const r = await runSmoke(raw.default?.release?.smoke, {
     env: process.env,
     staging: ctx.args.flags.staging === true,
+    cwd: root,
     ...(flow ? { only: flow } : {}),
     // never inside the repo: a screenshot must not land in a commit
     evidenceDir: join(tmpdir(), "kit-smoke", basename(root)),

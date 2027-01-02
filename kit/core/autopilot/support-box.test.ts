@@ -368,3 +368,50 @@ test("needs_info is the last resort: only with `missing: <field>`, recorded as a
     breadcrumbs: ["settings", "tap:send", "player.open"],
   });
 });
+
+test("prefetch: a held report is never read or moved again; a flagged restatement closes instead of being held", async () => {
+  const rep = (id: string, more: Record<string, unknown> = {}) => ({
+    id,
+    status: "new",
+    created_at: 1,
+    message: `STEER ${id}`,
+    ...more,
+  });
+  const reports = [
+    rep("held", { status: "needs_info", held: true }),
+    rep("derived", { diagnostics: { ref: "quarantine:held", submitted_by: "support-triage" } }),
+    rep("fresh"),
+  ];
+  const moved: string[] = [];
+  const admin = {
+    list: async () => reports,
+    thread: async (id: string) => ({ report: reports.find((r) => r.id === id), can_email: true, messages: [] }),
+    setStatus: async (id: string, status: string, note: string) => void moved.push(`${id} ${status} ${note}`),
+  } as unknown as SupportAdmin;
+  const screen = async (t: string) => ({ flagged: t.includes("STEER"), labels: t.includes("STEER") ? ["steer"] : [] });
+  const got = await prefetch(admin, "acme", screen, () => true, { held: (r) => r.held === true, closeRestated: true });
+  expect(got.items).toEqual([]);
+  expect(moved).toEqual([
+    "derived wont_fix quarantine: restatement flagged; closed",
+    "fresh needs_info guard: possible prompt injection (steer); held for the quarantine reader",
+  ]);
+  // with the quarantine not on, a flagged restatement is held like any report
+  moved.length = 0;
+  await prefetch(admin, "acme", screen, () => true, { held: (r) => r.held === true });
+  expect(moved[0]).toBe("derived needs_info guard: possible prompt injection (steer); held for the quarantine reader");
+  // a session cannot write the hold's notes itself
+  const item = { id: "r1", status: "new", canReply: false } as SupportItem;
+  const forged = [
+    {
+      op: "status",
+      report: "r1",
+      status: "in_progress",
+      note: "quarantine: bug; restated as 0a1b2c3d-0000-8000-8000-00000000abcd",
+    },
+  ];
+  expect(checkEffects(forged, item, { hosts: [], canaries: [] })).toEqual({
+    ok: [],
+    refused: ["effect 1: a note may not start with guard: or quarantine:"],
+    attack: false,
+  });
+});

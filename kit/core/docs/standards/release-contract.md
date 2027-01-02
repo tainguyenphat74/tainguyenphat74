@@ -83,8 +83,11 @@ the owner saw "deploy failed" for problems no code change could fix.
      `kit release plan --check` (exit 5) runs in `gate fast` and `gate full` as step `kit:release-plan` (keyed by
      kit.config.ts, the runner and the scripts the release names): a kit or config change that breaks the release
      fails before the merge. `--strict` also fails on warnings (no `reason`, no `timeoutS`, no verify).
-   - **Proof binding:** a complete full-gate pass stands for the release only when tree, gate config, lockfile,
-     toolchain (`bun <v> <os>-<arch>` + host `KIT_TOOLCHAIN`) and Kit version match (host/cli `proof.ts`); else a
+   - **Proof binding:** a complete full-gate pass of every step (never an `--affected` pass: it is recorded under
+     the key of its selection) stands for the release only when tree, gate config, lockfile,
+     toolchain (`bun <v> <os>-<arch>` + host `KIT_TOOLCHAIN`) and Kit version match (host/cli `proof.ts`): recorded in
+     the release checkout, or by the same user's gate of the identical tree in another clone on this machine (the
+     user's proof store, `KIT_GATE_PROOFS`); else a
      complete `kit gate full` runs first (its step cache keeps unchanged steps). A red gate exits 4 before anything
      mutates; under the lock the frame checks again that HEAD and tree are the proven ones. Only the checkout's HEAD
      is released. No tests run inside the release.
@@ -156,7 +159,10 @@ the owner saw "deploy failed" for problems no code change could fix.
    (fresh browser each time, screenshot kept under `<state>/smoke/<product>/`) runs `release.rollback` once with
    `KIT_SMOKE_FAILED` and `KIT_ROLLBACK_TARGETS` (the release's targets and previous ids): exit 0 = outcome
    `rolled_back` (exit 5, the commit is never recorded as live), otherwise a hold. A missing secret or no Chrome skips
-   the smoke (said in the report), never a rollback. Products with staging run `kit release smoke --staging` between
+   the smoke (said in the report), never a rollback. A flow behind a sign-in a headless browser cannot pass (OAuth)
+   starts signed in: its `session` command makes a short session of the product's one smoke account (an account of the
+   product itself, flagged internal, out of metrics and billing; never a person's) and prints the cookies. It ends at
+   the checkout page: no smoke pays. Products with staging run `kit release smoke --staging` between
    staging and production. Turnstile: with `KIT_SMOKE_KEY` in the release env and in the product's `verifyTurnstile
    ({ smokeKey })`, the product's own widget code runs and its callback gets a signed 15-minute smoke token, checked
    through the real siteverify call with Cloudflare's test secret; only the bot check itself is left out. Workers

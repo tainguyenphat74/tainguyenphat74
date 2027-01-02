@@ -645,9 +645,41 @@ export function cleanUsage(text: string): string {
   }
 }
 
+/** A file an effect request may name (`effects.ts` `file` fields): one plain name; the list caps what is taken back. */
+const HANDED_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const HANDED_MAX = 20;
+const HANDED_BYTES = 400_000;
+
+/** The plain file names the request list's args hold (what a `file` field may point at), in order, capped. */
+function handedNames(list: string): string[] {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(list);
+  } catch {
+    return [];
+  }
+  const names: string[] = [];
+  for (const r of Array.isArray(raw) ? raw.slice(0, 20) : []) {
+    const args = (r as { args?: unknown } | null)?.args;
+    if (!args || typeof args !== "object" || Array.isArray(args)) continue;
+    for (const v of Object.values(args))
+      if (
+        typeof v === "string" &&
+        HANDED_NAME.test(v) &&
+        !(BACK as readonly string[]).includes(v) &&
+        !names.includes(v)
+      )
+        names.push(v);
+  }
+  return names.slice(0, HANDED_MAX);
+}
+
 /**
  * Copy the allow-listed result files from the box's `.autopilot` dir into the runner's: every folder on the way must
  * be a real folder (no link), the file is opened without following a link, must be a regular file and is capped.
+ * With the request list come the files its requests name by a plain file name (an effect's `file` field, security.md
+ * rule 21; the same checks, at most HANDED_MAX files and HANDED_BYTES in all): the runner decides later which of them a
+ * declared field takes.
  */
 export function copyBack(
   from: string,
@@ -661,7 +693,8 @@ export function copyBack(
   // the destination too: a `.autopilot` the base committed as a link would send the runner's writes elsewhere
   for (const dir of [dirname(to), to])
     if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return [`${dir} is not a folder: nothing copied`];
-  for (const name of names) {
+  /** One file; its text when it was copied. */
+  const take = (name: string, max: number): string | null => {
     const dst = join(to, name);
     // `keep`: a later phase that wrote no such file leaves the earlier one (a fix round has no result.json)
     if (!keep) rmSync(dst, { force: true });
@@ -669,15 +702,15 @@ export function copyBack(
     try {
       fd = openSync(join(from, name), FS.O_RDONLY | FS.O_NOFOLLOW | FS.O_NONBLOCK);
     } catch {
-      continue;
+      return null;
     }
     rmSync(dst, { force: true });
     let data: Buffer;
     try {
       const st = fstatSync(fd);
-      if (!st.isFile() || st.size > MAX_COPY) {
-        notes.push(`${name} dropped (not a regular file or over ${MAX_COPY} bytes)`);
-        continue;
+      if (!st.isFile() || st.size > max) {
+        notes.push(`${name} dropped (not a regular file or over ${max} bytes)`);
+        return null;
       }
       data = Buffer.alloc(st.size);
       readSync(fd, data, 0, st.size, 0);
@@ -687,10 +720,23 @@ export function copyBack(
     const text = name === "usage.json" ? cleanUsage(data.toString("utf8")) : data.toString("utf8");
     const out = openSync(dst, FS.O_WRONLY | FS.O_CREAT | FS.O_EXCL | FS.O_NOFOLLOW, 0o600);
     try {
-      writeSync(out, text);
+      // the bytes as they are for a handed file (the runner checks them); the result files as text
+      if ((BACK as readonly string[]).includes(name)) writeSync(out, text);
+      else writeSync(out, data);
     } finally {
       closeSync(out);
     }
+    return text;
+  };
+  let list: string | null = null;
+  for (const name of names) {
+    const text = take(name, MAX_COPY);
+    if (name === "effects.json") list = text;
+  }
+  let left = HANDED_BYTES;
+  for (const name of list === null ? [] : handedNames(list)) {
+    const text = take(name, Math.min(MAX_COPY, left));
+    if (text !== null) left -= Buffer.byteLength(text);
   }
   return notes;
 }

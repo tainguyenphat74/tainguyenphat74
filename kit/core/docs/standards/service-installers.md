@@ -135,6 +135,11 @@ the port private (loopback by default); the TLS proxy or tunnel in front, backup
 watch monitors stay the company's own. A hosted service (`"kind": "command"`) maps the verbs to its deploy commands
 and `--check` to its health URL.
 
+When a service includes `kit_commit` in its health JSON, the installer checks that it matches the build commit
+stored at install. A new Kit pin with unchanged service files keeps the existing build commit and does not restart
+the service. Watch, Cashbook and Hub default their `release` label to that build; an explicit site label still wins
+without hiding the separate `kit_commit`. Services without build metadata keep the reachability-only check.
+
 ## Hardening drop-ins (units the shared installer does not render)
 
 `bun host/cli/src/service-harden.ts --config <hardening.json> [install | --check | score [--json] | uninstall]` writes

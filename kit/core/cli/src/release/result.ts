@@ -35,9 +35,20 @@ export interface ReleaseTarget {
   rollback?: "pointer" | "republish" | "rereview";
 }
 
+/**
+ * Which part of the repository this release shipped, as path patterns (regular expressions over repo paths):
+ * `shipped` = the targets it moved, `held` = the targets it left as they were. The runner reads it after the release:
+ * a merged fix that touches only `held` paths is not live yet and keeps its state until its own target is released.
+ */
+export interface ReleasePaths {
+  shipped: string[];
+  held: string[];
+}
+
 export interface ReleaseResult {
   state: ResultState;
   targets?: ReleaseTarget[];
+  paths?: ReleasePaths;
   /** Human steps left (exit 3): one line each, with the command or page. */
   human?: string[];
   /** Seconds per phase as the command measured them (build, upload, canary, observe, ...). */
@@ -89,6 +100,12 @@ export function parseResult(text: string | null | undefined): { result: ReleaseR
       }
     }
   }
+  if (r.paths !== undefined) {
+    const p = r.paths as Partial<ReleasePaths> | null;
+    const patterns = (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === "string");
+    if (!p || typeof p !== "object" || !patterns(p.shipped) || !patterns(p.held))
+      return { result: null, error: "$KIT_RESULT paths must be { shipped: string[], held: string[] }" };
+  }
   if (r.human !== undefined && (!Array.isArray(r.human) || r.human.some((h) => typeof h !== "string")))
     return { result: null, error: "$KIT_RESULT human must be an array of strings" };
   if (r.transient !== undefined && typeof r.transient !== "boolean")
@@ -119,6 +136,14 @@ export function cleanResult(r: ReleaseResult): ReleaseResult {
             ...(t.receipt !== undefined ? { receipt: clip(t.receipt) } : {}),
             ...(t.rollback && ROLLBACK.includes(t.rollback) ? { rollback: t.rollback } : {}),
           })),
+        }
+      : {}),
+    ...(r.paths
+      ? {
+          paths: {
+            shipped: r.paths.shipped.slice(0, 50).map((p) => String(p).slice(0, 500)),
+            held: r.paths.held.slice(0, 50).map((p) => String(p).slice(0, 500)),
+          },
         }
       : {}),
     ...(r.human ? { human: r.human.slice(0, 20).map((h) => String(h).slice(0, 300)) } : {}),

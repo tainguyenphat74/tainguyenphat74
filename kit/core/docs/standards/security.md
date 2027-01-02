@@ -17,14 +17,13 @@ prompt injection, and a determined attacker gets past every published one.
    ledger row (`runs.trust`). A resume keeps the trust of the run it finishes. Nothing read at run time raises it:
    a precheck's `KIT_INPUT_TRUST:` line, a judge, an artefact's taint mark can only lower it; a precheck's
    `KIT_UNTRUSTED_FLAGGED:` line makes the run `hostile`. Unknown channels and missing values count as untrusted.
-   A `hostile` run opens no session at all (boxed or not): it ends `skipped/hostile_input` with
-   `held: decision deny session: ...` (one digest line naming the flagged ids). The precheck keeps flagged input out
-   of the queue so the rest of the work goes on: support moves a flagged report to `needs_info` with the guard's note
-   (for a person) and names only reports that stay queued (the move failed, or the host's judge could not answer:
-   `unscreened`, retried next run), or all of them when nothing else waits.
-   Why: the only safe direction for a signal an attacker may influence is down; text a guard already flagged has no
-   reason to reach a model with tools.
-   Check: `host/autopilot/trust.test.ts`, `host/autopilot/contract.test.ts` "a flagged report opens no session".
+   A `hostile` run opens no session and ends `skipped/hostile_input` with `held: decision deny session: ...` (one digest line naming the flagged ids). Flagged text is read in one place: a quarantine session, opened by a support run that is not itself hostile (the flagged report has left its queue), for one guard-held feedback report (`needs_info`, newest status note `guard: ...`, set by the precheck, the boxed prefetch or a product's intake). A quarantine session (`host/autopilot/src/quarantine.ts`) is a boxed session (rule 13) that
+   (a) gets exactly one guard-held report (id, kind, version, the text its user wrote) and the product tree at the base commit, nothing else: no briefing, no Watch data, no ids of the user, no other report or customer data, no asks, no public hosts, no services, no requests; 8 turns, 300 s;
+   (b) keeps nothing: its commits and tree are dropped and its `result.json` is never read; it has no PR, merge, deploy, follow-up, ask or summary of its own;
+   (c) answers with one `quarantine` entry in `.autopilot/effects.json` about that report id, checked by the host: a class (`bug`, `idea`, `question`, `abuse`, `money`) and, for a bug or idea, a restatement in structured fields (a small character set, one line each, no URL, host name, address or token-shaped run; the rendered text passes the same screen as any report, its command rules included). One bad field rejects it whole.
+   The host acts, never the session (`support.md` rule 5): the restatement becomes a NEW report, the reply is the host's fixed wording, state moves and budgets are the host's; every decision is one audit line, the digest gets one `quarantine:` line with counts. Lever `KIT_SUPPORT_QUARANTINE`: `on` (default), `shadow` (the decision is logged, nothing is carried out, the hold stays), `off` (the hold only).
+   Why: the only safe direction for a signal an attacker may influence is down, and a hold "for a person" was a queue nobody read (4 holds in 30 days, all honest reports, 33-92 h each). A reader with no credential, no customer data and no network but the model relay, whose every output is a checked enum or a screened plain sentence, gives the report a decision without giving its text a session with tools or a way out. Limit: the restatement is a model's reading of hostile text: it is trusted as little as any report.
+   Check: `host/autopilot/trust.test.ts`, `host/autopilot/quarantine.test.ts` (red-team fixtures `test/quarantine-redteam.json`), `host/autopilot/contract.test.ts` "a flagged report opens only a quarantine session".
 
 3. The run's trust picks its capability profile before the session: `operator`/`internal` → `operator`; anything lower
    → `contained`; live-chat research (or a job's `profile: "reader"`) → `reader`. A job may ask for less power, never
@@ -60,6 +59,10 @@ prompt injection, and a determined attacker gets past every published one.
    `autopilot decide --head <sha>` (exit 0 = may merge, 3 = held, 75 = no verdict yet): the live-chat learned-answers
    docs PR is one (only `docs/support.md`, no code, command or link to a host the docs do not name yet;
    `support-chat-learned`, decided by the host's Kit checkout; a held answer is never served by the chat again). A
+   change one of the product's jobs lands in ANOTHER repository (a vendor fixing its library from its users' reports)
+   gets it with `--dir <checkout> --paths <file>`: the same checks on that checkout, against that repository's own
+   protected globs (the default list describes a product repository; the two flags only go together, an empty list is
+   refused, and the product's own checkout never takes another list). A
    failing, erroring or timed-out second check holds (fail closed). A review session that ends with no valid answer holds
    and says why in fixed words (no readable file, malformed, wrong nonce, an ok from a failed session), also one the
    model ended in an error (exit 1: an error result, its turn limit; a steered reviewer must not keep the PR waiting in a
@@ -116,7 +119,9 @@ prompt injection, and a determined attacker gets past every published one.
    check, briefing) run from the main checkout, never inside the worktree, and the runner writes their input files
    (PR body, diff) to private files, not into the worktree. This holds until the change is decided clean (rule 4) and
    merged (or, for a `merge: controller` job, handed to its controller after the decision: rule 13); its release then
-   runs with the runner's environment as before. A product's own `pr.open`/`pr.merge`
+   runs with the runner's environment as before. A run that only releases the merged base (`KIT_RELEASE_PENDING`, a
+   resumed merged run) has no session and no branch, so it gets that environment once its tree is
+   on the freshly fetched base. A product's own `pr.open`/`pr.merge`
    command therefore names the branch or URL (`{branch}`, `{url}`), never the current one.
    Why: the red-team suite's gate ran the session's test script with the runner's whole environment and sent it out.
    Limit: on a root runner the same script can still read files and other processes' environments; the OS sandbox
@@ -274,7 +279,7 @@ prompt injection, and a determined attacker gets past every published one.
     channel is not `repo`, `ci` or `operator` as its shape only: numbers, booleans and list lengths, no string
     (`trust/briefing.ts`; any object below a provider's top-level fields keeps only its size). Recent commit subjects are their own
     provider (`commits`, not `repo`: agents fed by outsiders' text write them). A failed `kit context` gives such a
-    run no output tail. Untrusted runs get the whole briefing (they are contained). The same run's prompt gets no ask
+    run no output tail. Untrusted runs get the whole briefing (they are contained), except strangers' public text collected in bulk (channel `store-reviews`): every run's briefing carries its counts, and only a boxed session gets the text, under the prompt's "Prefetched data" (`QUOTED_CHANNELS`, `quotedData`). The same run's prompt gets no ask
     an untrusted run of its job wrote, a claimed issue by id only (no title), and a red-base diagnosis names what
     landed by PR number or short hash, never by subject. A bug run's Watch issue views (stack, events) go only to
     untrusted runs: the last part of the prompt, every line quoted (`> `), closed by a runner end line; the box's
@@ -314,9 +319,12 @@ prompt injection, and a determined attacker gets past every published one.
     Check: `host/autopilot/egress.test.ts`, `host/autopilot/contained.test.ts`.
 
 16. A boxed `support` run (rule 13) never gives a session the feedback service or another user's text.
+    Its words reach no person either: the run's summary and its ask are the runner's own (`host/autopilot/src/support-words.ts`:
+    report id, kind, the effects carried out, the owner category of an ask, fixed wording), with at most one short quoted
+    title that passes the field check of a quarantine restatement; an ask the session left is kept by id, never dropped.
     The runner reads the waiting reports with its own access (`host/autopilot/src/support-box.ts`; at most 20 threads
-    per run), screens every message the user wrote in each thread (a flagged one moves to `needs_info` for a person, one
-    the judge could not screen stays waiting), and gives each report its own boxed session with that report (ids that
+    per run), screens every message the user wrote in each thread (a flagged one moves to `needs_info`, the hold of
+    rule 2; one the judge could not screen stays waiting), and gives each report its own boxed session with that report (ids that
     have the shape of ids, kind, version, the thread's text with the team's answers cut of what they quote; no address)
     as data in the prompt and the briefing without its feedback sections or open asks. Every session starts from the same commit and its commits are dropped, so one user's text
     never reaches another's session through the repository. The session answers by writing `.autopilot/effects.json`
@@ -420,8 +428,9 @@ prompt injection, and a determined attacker gets past every published one.
     gate output and never get it. Any exit but 0 ends the run `failed/prefetch_failed` with no session (an urgent claim
     is given back); the run file keeps only the exit and the redacted end of stderr. Not for `support` kinds (rule 16
     reads per report). The credential never enters the box, and the prefetch never runs code from the run's tree.
-    A command that reads several sources exits 0 and prints `NOT READ (<reason>)` for one that failed: the session is
-    told to name it as not read, never as 0 (`prompt.ts` `sourcesLine`; briefing sources that failed are named there too).
+    A command that reads several sources exits 0 and prints one line `<name>: NOT READ (<reason>)` for each one that
+    failed: the session is told to name it as not read, never as 0 (`prompt.ts` `sourcesLine`; briefing sources that
+    failed are named there too), and a job that requires the source does not end `ok` without it (`autopilot.md` rule 21).
     Why: jobs that read Watch, Search Console or host files ran unboxed as root only for those reads.
     Limit (said plainly): what the prefetch prints, the session can send to any host its job lists: prefetch
     aggregates and ids, not private user text, for a job with hosts; the output's trust is the job's declared `inputs`.
@@ -431,7 +440,7 @@ prompt injection, and a determined attacker gets past every published one.
     only REQUESTS it in `.autopilot/effects.json` (`[{op, args}]`, at most 20) and holds no credential for it. The
     job declares each op in `kit.config.ts` (`effects: { <op>: { run, max, perDay, key, when, args } }`, a protected
     path): `run` is the operator's command, `args` the string fields it takes (`max` length, `required`, `multiline`,
-    an anchored `pattern` (max 500, no quantified group, backreference or lookaround), `email` with allowed domains, `url` with allowed hosts). The runner keeps the work
+    an anchored `pattern` (max 500, no quantified group, backreference or lookaround), `email` with allowed domains, `url` with allowed hosts, or `file`: the request names one text file the session wrote in `.autopilot/`, and the runner reads it with the list: a plain name, a regular file with one name, no link followed, `.autopilot` a real folder, valid UTF-8, at most `max` bytes (up to 100,000; 400,000 for all files of a run), then checked like every field: an artefact too big for a form field, such as a patch a host command lands; from a box the files a request names by a plain name come back with the list, at most 20). The runner keeps the work
     session's list (fix and rebase sessions cannot replace it) and, after the run has given back its agent lease,
     checks every request: declared op, at most `max` per run, declared fields only, every field one line unless
     `multiline`, sizes and shapes, no runner secret value or credential shape, and the canary scan over every decoded
@@ -445,7 +454,7 @@ prompt injection, and a determined attacker gets past every published one.
     `<stateDir>/effects/<product>.jsonl`, refusals before the command included. A request is not a result: the runner
     counts what was carried out per op; any refusal puts that count in front of the run's summary (`effects: outreach 2 of 4
     done`), an op with none carried out ends the run `failed` / `effects_refused` (its merge or release stands), and the
-    job's next session is told the last count. The prompt names each field's pattern and allowed domains. Domain rules (daily caps, opt-outs, wording) stay in the operator's
+    job's next session is told the last count. A `merge: "none"` job's own check (`verify`) runs after the effects of a run that asked for any (before them when it asked for none): its work on another service exists only then. The prompt names each field's pattern and allowed domains. Domain rules (daily caps, opt-outs, wording) stay in the operator's
     command. An effect command is never an agent with tools: a generator that runs one (an image tool driving a
     coding CLI) is not an effect. The Kit's operator side is `host/autopilot/scripts/effect.ts` (run from the main
     checkout, `$KIT_REPO_DIR`, never the run's tree): `mail` sends one plain-text mail under an operator policy file
@@ -461,6 +470,10 @@ prompt injection, and a determined attacker gets past every published one.
     folder, only when a DKIM signature of the From's organisation verifies against DNS (aligned DKIM = DMARC pass;
     headers the sender wrote, such as Authentication-Results, count for nothing) and it is no list/bulk/auto mail;
     `mailbox list` is the matching prefetch (message ids, sender, subject, decoded text, `replyable`).
+    The op `listing` (a directory, registry or launch site queued for the job that works with the team's browser
+    logins) takes its URL only from the product's `growth.directories` and the host's `KIT_LISTING_HOSTS` (host name
+    globs), whatever its own `url` field allows; no list = every request refused. A directory a session found in a
+    page, a mail or a reply is named in `action` for the operator to add, never queued by the run that read it.
     Why: growth, mail and store jobs ran unboxed as root only because their session needed the credential to act.
     Limit (said plainly): the session chooses the values; a declared mail op is a channel to any address its `email`
     rule allows, bounded by the field sizes, `perDay` and the command's own caps.

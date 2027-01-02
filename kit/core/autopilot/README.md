@@ -75,6 +75,9 @@ autopilot: {
 - `precheck`: zero-token command first; exit 1 = nothing to do (no session, row, report), else `precheck_failed`
   (a machine failure, e.g. a timeout or 5xx, is `skipped/precheck_infra` for its first 2 h; a job whose next slot is
   more than 6 h away is then started again by `autopilot retry` every 30 min for up to 6 h).
+- `sources: { required: [...] }`: what the job cannot work without (`src/sources.ts`, autopilot.md rule 21; default by
+  kind). The runner reads every source on the host; none of the required ones read = `skipped/sources_unread` with no
+  session (failed after 2 h), one unread and a run that changed nothing = `failed/sources_unread`, never `ok`.
 - `merge: "none"` with `verify`: the session ships its own work, so this command (host, runner checkout, no session)
   decides whether the run is done. Not 0 = `failed/check_failed`; exit 75 = safe to start again, the follow-up job
   re-runs it once. It gets the precheck's words in `KIT_PRECHECK_OUTPUT`. Without `verify` such a run ends `ok` on the
@@ -82,8 +85,10 @@ autopilot: {
   A precheck that exits 0 with a `KIT_RELEASE_PENDING: <why>` line says the base branch holds merged work that was
   never released (a release that failed after its merge, a hand merge): the run ships the base's newest commit as it
   is through the job's `deploy` + `verify` under the release lock (no agent session, no gate re-run, no PR; outcome
-  `released`, the release sweep marks its fixes). A product compares its served commit with the base in such a
-  precheck (e.g. a `release` job every hour) so a merged fix never waits for a person.
+  `released`, the release sweep marks its fixes). An hourly `release` job with the precheck
+  `bun kit/core/config/bin/kit.ts kit/core/rollout/release-pending-cli.ts <release.json|targets.json>` compares what
+  production serves with the base, so a merged fix never waits for a person. Such a run has no session and no branch of
+  its own, so its preflight and release get the runner's environment whatever the job reads otherwise.
   Outage path (rule 14): `bun kit/core/autopilot/src/urgent-precheck.ts [--health <url>]` exits 0 only for an
   unclaimed urgent watch issue of the product or a failing health URL; the bugfix run then claims the issue.
   `deploy: true` runs `kit gate deploy --strict` after the merge (pack steps build and plan, roll nothing out; `deploy:

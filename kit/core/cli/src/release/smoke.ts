@@ -16,9 +16,16 @@
  *         { click: "text=Sign in" },                           // CSS selector or text=<button/link text>
  *         { url: "/dashboard" },                               // regex over location.href
  *         { text: "Sign out" },                                // visible text on the page
- *       ], cleanup: [ ... ] }],                                // always runs after the flow (delete a sign-up user)
+ *       ], cleanup: [ ... ] },                                 // always runs after the flow (delete a sign-up user)
+ *       { id: "checkout", session: "bun scripts/smoke-session.ts", steps: [ ... ] }], // starts signed in
  *     },
  *   }
+ *
+ * `session` = the product's own command for a flow behind a sign-in a headless browser cannot pass (an OAuth provider):
+ * it makes a short session of the product's ONE smoke account (flagged internal, never a person's) and prints the
+ * cookies as a JSON array `[{ url, name, value }]`; `url` must be one of the flow's hosts. Run from the repo root with
+ * the release env and `KIT_SMOKE_ENV` (`production` or `staging`), before every try. Its output is never logged. Without a session the flow is
+ * `skipped`.
  *
  * `{run}` in a value is a unique id per run (sign-up addresses). A flow whose `$VAR` is missing is `skipped`, never a
  * rollback (a missing secret is the machine's problem, not the release's). With `KIT_SMOKE_KEY` in the env, the
@@ -26,7 +33,7 @@
  * `verifyTurnstile` (core/security, `smokeKey`) accepts through the real siteverify call: the bot check itself is the
  * only part a headless browser on a server cannot pass.
  */
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHmac } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -45,6 +52,8 @@ export interface Flow {
   steps: Step[];
   /** Always run after the steps (pass or fail): sign out, delete the sign-up account. */
   cleanup?: Step[];
+  /** Prints the cookies of a signed-in session (header above); the flow starts with them. */
+  session?: string;
   /** Per-step wait, ms (default 20000). */
   timeoutMs?: number;
 }
@@ -87,6 +96,8 @@ export function smokeErrors(smoke: SmokeConfig | undefined, rollback: string | u
   for (const f of flows) {
     if (!f.id || ids.has(f.id)) out.push(`release.smoke flow ids must be unique and set (${f.id || "empty"})`);
     ids.add(f.id);
+    if (f.session !== undefined && !String(f.session).trim())
+      out.push(`release.smoke flow ${f.id}: session is an empty command`);
     if (!f.steps?.length) out.push(`release.smoke flow ${f.id}: no steps`);
     for (const s of [...(f.steps ?? []), ...(f.cleanup ?? [])]) {
       const keys = Object.keys(s).filter((k) => (STEP_KEYS as readonly string[]).includes(k));
@@ -298,10 +309,62 @@ const describe = (s: Step) => {
   return k === "fill" ? `fill ${v}` : `${k} ${String(v).slice(0, 80)}`;
 };
 
+export interface SessionCookie {
+  url: string;
+  name: string;
+  value: string;
+}
+
+/**
+ * The cookies a `session` command printed (pure); throws with a reason that holds no value. Every cookie is for one of
+ * the flow's hosts: a session never goes to another site.
+ */
+export function sessionCookies(stdout: string, hosts: Record<string, string>): SessionCookie[] {
+  const origins = new Set(Object.values(hosts).map((h) => new URL(h).origin));
+  let list: unknown;
+  try {
+    list = JSON.parse(stdout);
+  } catch {
+    throw new Error("its output is not JSON");
+  }
+  if (!Array.isArray(list) || !list.length) throw new Error("it printed no cookie");
+  return list.map((c: Partial<SessionCookie> | null) => {
+    if (typeof c?.url !== "string" || typeof c.name !== "string" || typeof c.value !== "string" || !c.name)
+      throw new Error("a cookie needs url, name and value");
+    if (!URL.canParse(c.url) || !origins.has(new URL(c.url).origin))
+      throw new Error("a cookie's url is not one of release.smoke's hosts");
+    return { url: c.url, name: c.name, value: c.value };
+  });
+}
+
+/** Runs the `session` command (60 s); an Error names why there is no session, never what the command printed. */
+function openSession(
+  command: string,
+  o: { hosts: Record<string, string>; env: Record<string, string | undefined>; staging?: boolean; cwd?: string },
+): SessionCookie[] {
+  const r = spawnSync("bash", ["-c", command], {
+    cwd: o.cwd,
+    env: { ...o.env, KIT_SMOKE_ENV: o.staging ? "staging" : "production" },
+    encoding: "utf8",
+    timeout: 60_000,
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  if (r.status !== 0) throw new Error(r.status === null ? "it did not end in 60 s" : `it exited ${r.status}`);
+  return sessionCookies(r.stdout, o.hosts);
+}
+
 /** One flow in a fresh headless Chrome profile; the profile is removed whatever happens. */
 export async function runFlow(
   flow: Flow,
-  o: { hosts: Record<string, string>; env: Record<string, string | undefined>; chrome: string; evidenceDir?: string },
+  o: {
+    hosts: Record<string, string>;
+    env: Record<string, string | undefined>;
+    chrome: string;
+    evidenceDir?: string;
+    staging?: boolean;
+    /** Where a `session` command runs: the product's repo root. */
+    cwd?: string;
+  },
 ): Promise<FlowResult> {
   const t0 = performance.now();
   const runId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
@@ -312,6 +375,14 @@ export async function runFlow(
   const secs = () => Math.round((performance.now() - t0) / 100) / 10;
   if (missing.size)
     return { id: flow.id, state: "skipped", why: `missing env ${[...missing].join(", ")}`, seconds: secs() };
+  let cookies: SessionCookie[] = [];
+  if (flow.session)
+    try {
+      cookies = openSession(flow.session, o);
+    } catch (e) {
+      const why = `no signed-in session: ${e instanceof Error ? e.message : "the command failed"}`;
+      return { id: flow.id, state: "skipped", why, seconds: secs() };
+    }
   const ms = flow.timeoutMs ?? 20_000;
   const profile = mkdtempSync(join(tmpdir(), "kit-smoke-"));
   const chrome = spawn(
@@ -360,6 +431,10 @@ export async function runFlow(
     await page.send("Runtime.enable");
     const key = o.env.KIT_SMOKE_KEY?.trim();
     if (key) await page.send("Page.addScriptToEvaluateOnNewDocument", { source: turnstileShim(smokeToken(key)) });
+    for (const c of cookies) {
+      const secure = c.url.startsWith("https:");
+      await page.send("Network.setCookie", { ...c, secure, httpOnly: true, sameSite: "Lax" });
+    }
     let failure = "";
     for (const s of flow.steps) {
       current = describe(s);
@@ -434,6 +509,7 @@ export async function runSmoke(
     only?: string;
     evidenceDir?: string;
     chrome?: string | null;
+    cwd?: string;
   },
 ): Promise<SmokeReport> {
   const flows = (smoke?.flows ?? []).filter((f) => !o.only || f.id === o.only);
@@ -445,20 +521,20 @@ export async function runSmoke(
   if (!chrome) return { ok: true, ran: false, flows: [], why: "no Chrome/Chromium on this machine (CHROME_PATH)" };
   const results: FlowResult[] = [];
   for (const flow of flows) {
-    let r = await runFlow(flow, {
+    const opts = {
       hosts,
       env: o.env,
       chrome,
+      staging: o.staging === true,
+      ...(o.cwd ? { cwd: o.cwd } : {}),
       ...(o.evidenceDir ? { evidenceDir: o.evidenceDir } : {}),
-    });
+    };
+    let r = await runFlow(flow, opts);
     if (r.state === "failed") {
-      const again = await runFlow(flow, {
-        hosts,
-        env: o.env,
-        chrome,
-        ...(o.evidenceDir ? { evidenceDir: o.evidenceDir } : {}),
-      });
-      r = again.state === "passed" ? { ...again, why: `passed on the second try (first: ${r.why})` } : again;
+      const again = await runFlow(flow, opts);
+      // a flow fails only when it failed twice; no session for the second try says what the first one saw
+      if (again.state === "passed") r = { ...again, why: `passed on the second try (first: ${r.why})` };
+      else r = again.state === "failed" ? again : { ...again, why: `failed once (${r.why}), then ${again.why}` };
     }
     results.push(r);
   }
@@ -514,6 +590,8 @@ export async function smokeAfterRelease(
     runRollback: (command: string, env: Record<string, string>) => Promise<number | null>;
     log?: (line: string) => void;
     chrome?: string | null;
+    /** The product's repo root (a flow's `session` command runs there). */
+    cwd?: string;
     /** The flow runner (tests replace it). */
     run?: typeof runSmoke;
   },
@@ -522,6 +600,7 @@ export async function smokeAfterRelease(
     env: o.env,
     ...(o.evidenceDir ? { evidenceDir: o.evidenceDir } : {}),
     ...(o.chrome !== undefined ? { chrome: o.chrome } : {}),
+    ...(o.cwd ? { cwd: o.cwd } : {}),
   });
   for (const line of smokeLines(report)) o.log?.(line);
   if (report.ok) return { failed: false, restored: false, rollbackFailed: false, why: report.why, report };

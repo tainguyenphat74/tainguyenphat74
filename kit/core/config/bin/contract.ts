@@ -17,7 +17,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
  * the product differs.
  */
 import { Glob } from "bun";
-import { commandStubText } from "./command-stub.ts";
+import { isCommandStub } from "./command-stub.ts";
 
 // this file sits at <tree>/core/config/bin (a Kit revision) or <repo>/kit/core/config/bin (a product's copy)
 const tree = resolve(import.meta.dir, "../../..");
@@ -110,7 +110,7 @@ if (kit) {
       if (!lane || f === file) continue;
       const mine = join(repo, "kit", "core", lane[2] as string);
       const rel = `kit/core/${lane[2]}`;
-      const stubbed = () => COMMAND.test(rel) && readFileSync(mine, "utf8") === commandStubText(rel);
+      const stubbed = () => COMMAND.test(rel) && isCommandStub(rel, readFileSync(mine, "utf8"));
       if (existsSync(mine) && !readFileSync(mine).equals(readFileSync(f)) && !stubbed()) differ.push(rel);
     }
     // a source the product added to the module (no pin counterpart) is product code the pinned test never sees

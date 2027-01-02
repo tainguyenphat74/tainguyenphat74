@@ -206,6 +206,8 @@ export interface KitConfig {
      * put something live; a flow failing twice runs `rollback` (release-contract.md rule 9). Steps: `goto`, `fill` +
      * `value`, `click` (CSS or `text=<label>`), `url` (regex), `text`, `eval`; `{host}` from `hosts` (`staging` for
      * `kit release smoke --staging`), `$VAR` from the release env (test account secrets), `{run}` a unique id.
+     * `session`: a command that prints the cookies of a short session of the product's smoke account (`[{ url, name,
+     * value }]`, `KIT_SMOKE_ENV` = production | staging), for flows behind a sign-in a headless browser cannot pass.
      */
     smoke?: {
       hosts?: Record<string, string>;
@@ -214,6 +216,7 @@ export interface KitConfig {
         id: string;
         steps: SmokeStep[];
         cleanup?: SmokeStep[];
+        session?: string;
         timeoutMs?: number;
       }[];
     };

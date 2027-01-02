@@ -11,6 +11,7 @@ import { MAX_OWN_IDEAS } from "./ideas.ts";
 import { hostSetting } from "./keywords.ts";
 import { requestSources } from "./requests.ts";
 import { DEFAULT_REVIEW } from "./review-paths.ts";
+import { sourcesConfig } from "./sources.ts";
 import {
   type AutopilotConfig,
   type EffectSpec,
@@ -33,8 +34,23 @@ type Raw = {
     feedback?: { url?: string };
   };
   context?: { providers?: { id?: string }[] };
-  growth?: { site?: string };
+  growth?: { site?: string; directories?: string[] };
 };
+
+/**
+ * Directory hosts a `listing` effect may queue (`effects.ts LISTING_OP`): the product's `growth.directories` and the
+ * host's shared `KIT_LISTING_HOSTS` (commas or spaces). Host name globs only; anything else fails when the config loads.
+ */
+export function listingHosts(own: unknown, env: Record<string, string | undefined> = process.env): string[] {
+  if (own !== undefined && !Array.isArray(own)) throw new Error("growth.directories is a list of host names");
+  const HOST = /^(?:\*\.)?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
+  for (const h of (own as unknown[] | undefined) ?? [])
+    if (typeof h !== "string" || !HOST.test(h))
+      throw new Error(`growth.directories: ${JSON.stringify(h)} is not a host name`);
+  // the host's list is shared by every product: a bad entry there is left out, it never stops a job from loading
+  const shared = (hostSetting("KIT_LISTING_HOSTS", env) ?? "").split(/[\s,]+/).filter((h) => HOST.test(h));
+  return [...new Set([...((own as string[] | undefined) ?? []), ...shared])];
+}
 
 /** Per-kind defaults: effort and limits follow the job; the model stays the agent host's default unless set. */
 const KIND_DEFAULTS: Record<JobKind, Partial<JobConfig>> = {
@@ -286,7 +302,11 @@ function effectSpecs(id: string, raw: Record<string, EffectSpec>): Record<string
     for (const [name, f] of Object.entries(e.args)) {
       if (!/^[a-z][a-z0-9_]{0,40}$/.test(name) || name in {})
         bad(`${op}: field ${JSON.stringify(name)} is not [a-z0-9_]`);
-      if (!f || !Number.isInteger(f.max) || f.max < 1 || f.max > 20_000) bad(`${op}.${name}: max must be 1-20000`);
+      // a `file` field carries an artefact of the run (a patch, a draft): bytes of text, up to the size a review reads
+      const cap = f?.file ? 100_000 : 20_000;
+      if (!f || !Number.isInteger(f.max) || f.max < 1 || f.max > cap) bad(`${op}.${name}: max must be 1-${cap}`);
+      if (f.file && (f.pattern !== undefined || f.email || f.url || f.multiline))
+        bad(`${op}.${name}: a file field takes no pattern, email, url or multiline`);
       if (f.pattern !== undefined) {
         try {
           effectPattern(f.pattern);
@@ -398,6 +418,7 @@ export function resolveJob(input: JobConfig | JobKind, toolsets: readonly string
   )
     throw new Error(`autopilot job ${j.id}: ownIdeasPerWeek is a whole number 0-${MAX_OWN_IDEAS} of a feature job`);
   const requests = requestSources(j.id, j.kind, d.requests);
+  const sources = sourcesConfig(j.id, d.sources);
   if (requests.length && d.inputs && !d.inputs.includes("feature-requests"))
     throw new Error(`autopilot job ${j.id}: requests are outsiders' text: add feature-requests to inputs`);
   if (d.watch && !(d.watch.project?.trim() && d.watch.keyEnv?.trim()))
@@ -435,6 +456,7 @@ export function resolveJob(input: JobConfig | JobKind, toolsets: readonly string
     ...(d.minIntervalH ? { minIntervalH: d.minIntervalH } : {}),
     ...(d.ownIdeasPerWeek ? { ownIdeasPerWeek: d.ownIdeasPerWeek } : {}),
     ...(requests.length ? { requests } : {}),
+    ...(sources ? { sources } : {}),
     ...(d.inputs?.length ? { inputs: [...d.inputs] } : {}),
     ...(d.profile ? { profile: d.profile } : {}),
   };
@@ -596,6 +618,7 @@ export function resolveSettings(
     blogImageDirs: (a.blog?.imageDirs ?? []).filter((d) => typeof d === "string" && d.trim()).map((d) => d.trim()),
     blogImageBinds: hostSetting("KIT_BLOG_IMAGE_BINDS", env) ?? "",
     blogWeekly: weekly,
+    listingHosts: listingHosts(raw.growth?.directories, env),
     security: {
       canaryFiles: [
         ...(a.security?.canaryFiles ?? []),

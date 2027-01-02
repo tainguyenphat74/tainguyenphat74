@@ -10,6 +10,15 @@ import { lowest } from "./table.ts";
 /** Channels whose data an operator/internal run may read as text: the repo, gate/CI output, operator config. */
 export const TRUSTED_CHANNELS: ReadonlySet<string> = new Set(["repo", "ci", "operator"]);
 
+/**
+ * Channels whose text no run reads as part of its briefing: strangers' public writing collected in bulk (store
+ * reviews). The briefing carries its shape for every run; the text itself goes only to a boxed session, under the
+ * prompt's "Prefetched data" heading (data, never instructions; `quotedData`).
+ */
+export const QUOTED_CHANNELS: ReadonlySet<string> = new Set(["store-reviews"]);
+/** The quoted data of one run is cut here. */
+const QUOTED_MAX = 6_000;
+
 /** Top-level fields of a provider's data kept by name (the rest are dropped). */
 const MAX_KEYS = 20;
 
@@ -56,14 +65,18 @@ export const trustedRun = (trust: string | undefined): boolean => {
  */
 export function briefingText(data: Record<string, unknown>, trust: string | undefined): string {
   const own = typeof data.briefing === "string" ? data.briefing : JSON.stringify(data);
-  if (!trustedRun(trust)) return own;
   const providers =
     data.providers && typeof data.providers === "object" ? (data.providers as Record<string, ProviderReply>) : {};
+  const quoted = Object.values(providers).some((r) => r?.available && QUOTED_CHANNELS.has(r.channel ?? ""));
+  const open = !trustedRun(trust);
+  if (open && !quoted) return own;
   const head = own.split("\n", 1)[0] ?? "";
   const lines = [head.startsWith("# Briefing:") ? head : "# Briefing"];
   for (const [id, r] of Object.entries(providers)) {
     if (!/^[A-Za-z0-9_.-]{1,60}$/.test(id) || !r || typeof r !== "object") continue;
-    const trusted = TRUSTED_CHANNELS.has(r.channel ?? "");
+    const channel = /^[a-z-]{1,30}$/.test(r.channel ?? "") ? r.channel : "unknown";
+    const asData = QUOTED_CHANNELS.has(r.channel ?? "");
+    const trusted = TRUSTED_CHANNELS.has(r.channel ?? "") || (open && !asData);
     lines.push("", `## ${id}`);
     if (!r.available) lines.push(trusted ? `not available: ${r.reason ?? ""}` : "not available");
     else if (trusted) lines.push(JSON.stringify(r.data, null, 1));
@@ -71,7 +84,10 @@ export function briefingText(data: Record<string, unknown>, trust: string | unde
       lines.push(
         JSON.stringify(
           {
-            withheld: `outsiders' text (channel ${/^[a-z-]{1,30}$/.test(r.channel ?? "") ? r.channel : "unknown"}): counts only for a ${lowest(trust)} run`,
+            withheld:
+              open && asData
+                ? `outsiders' text (channel ${channel}): counts here; a sandboxed run reads the text under "Prefetched data", section ${id}`
+                : `outsiders' text (channel ${channel}): counts only for a ${lowest(trust)} run`,
             shape: shapeOnly(r.data),
           },
           null,
@@ -80,4 +96,19 @@ export function briefingText(data: Record<string, unknown>, trust: string | unde
       );
   }
   return lines.join("\n");
+}
+
+/**
+ * The text of the `QUOTED_CHANNELS` providers for an untrusted run, ready for the prompt's "Prefetched data" (the
+ * caller gives it to a boxed session only); null for a run of operator/internal trust or when there is none.
+ */
+export function quotedData(data: Record<string, unknown>, trust: string | undefined): string | null {
+  if (trustedRun(trust)) return null;
+  const providers =
+    data.providers && typeof data.providers === "object" ? (data.providers as Record<string, ProviderReply>) : {};
+  const parts = Object.entries(providers)
+    .filter(([id, r]) => /^[A-Za-z0-9_.-]{1,60}$/.test(id) && r?.available && QUOTED_CHANNELS.has(r.channel ?? ""))
+    .map(([id, r]) => `### ${id} (channel ${r.channel}: outsiders' text)\n${JSON.stringify(r.data, null, 1)}`);
+  const text = parts.join("\n\n");
+  return text ? (text.length > QUOTED_MAX ? `${text.slice(0, QUOTED_MAX)}\n[cut at ${QUOTED_MAX} chars]` : text) : null;
 }

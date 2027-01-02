@@ -313,4 +313,22 @@ Contract test: `bun test kit/core/autopilot`. Setup: skills `kit-agent-host`, `k
     the next install, and a pause nobody records outlives its wave.
     Check: `kit-fleet paused` lists every pause with its record; `bun test test/fleet-lanes.test.ts`.
 
+21. A run that could not read what its job needs never ends as "nothing to do". A sandboxed session reads nothing
+    itself: the runner reads the briefing providers (`kit context`: Watch, Feedback, search, a product's own
+    `context.providers`), the job's `sandbox.prefetch` and its request sources on the host and hands them in as data; a
+    source that did not answer is marked there with its reason (`not available: ...`, `<name>: NOT READ (<reason>)`)
+    and named again in the run's own lines. Each job has required sources (`sources: { required: [...] }` in
+    `kit.config.ts`; default by kind: `bugfix` watch and feedback, an urgent bug job watch, `feature` feedback and its
+    request sources, `growth` growth, `keywords` keywords, others none; a prefetch that printed nothing but NOT READ
+    lines always counts; `support` reads each report itself and skips as `precheck_infra`). None of them read = no
+    session and no tokens: `skipped / sources_unread`, `failed / sources_unread` once that lasts 2 h, and a job whose
+    next slot is more than 6 h away is started again by `autopilot retry`. Some unread = the session runs on what
+    there is (an urgent fix is not held up), but a run that then changes nothing ends `failed / sources_unread`
+    instead of `ok / no_change`: the ledger, the follow-up job (one re-run) and the hub see it like any failure, and
+    its typed effects are not carried out. A job prompt never names a host command, a host path or a service CLI
+    for a sandboxed job: what it needs is a provider or a prefetch line, in the product's `kit.config.ts`.
+    Why: boxed runs ended `ok` for weeks while their own summary said the mail, the logs or the state folder could
+    not be read; outreach stopped and user reports were closed as "not reproducible" without anyone noticing.
+    Check: `bun test host/autopilot/sources.test.ts`; `host/autopilot/contract.test.ts` "required sources".
+
 One model account works. Heavy use: skill `kit-agent-host`.
